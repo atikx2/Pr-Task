@@ -1,7 +1,10 @@
 /* ============================================================
    PR Earn — app logic (vanilla JS, mobile-first SPA)
    Personal earning dashboard for the PR.SOCIAL worker API.
+   NOTE: wrapped in an IIFE so its internal names never collide
+   with js/api.js globals (class ApiError, async function api).
    ============================================================ */
+(function () {
 'use strict';
 
 /* ---------------- helpers ---------------- */
@@ -47,6 +50,7 @@ function host(url) { try { return new URL(url).hostname.replace(/^www\./, ''); }
 const AppState = window.AppState = {
   token: LS.get('token', ''),
   proxy: LS.get('proxy', ''),
+  demo: LS.get('demo', null),
   theme: LS.get('theme', 'dark'),
   autoNext: LS.get('autoNext', false),
   earnMode: LS.get('earnMode', 'single'),
@@ -70,6 +74,10 @@ const AppState = window.AppState = {
 window.PR_STATE_SAVED_KEYS = { saveCd: true };
 
 function saveToken() { LS.set('token', AppState.token); }
+/* Demo mode defaults to ON while there is no API token, so the whole
+   app is explorable before the key arrives. */
+if (AppState.demo === null) AppState.demo = !AppState.token;
+LS.set('demo', AppState.demo);
 function saveSettings() {
   LS.set('proxy', AppState.proxy); LS.set('theme', AppState.theme);
   LS.set('autoNext', AppState.autoNext); LS.set('earnMode', AppState.earnMode);
@@ -189,6 +197,14 @@ async function pingHealth() {
   } catch (e) { setNet('bad'); }
 }
 
+function demoBannerHtml() {
+  return `<div class="banner-note" style="border-color:rgba(129,140,248,.5);background:rgba(99,102,241,.12)">
+    🎬 <b>Demo Mode</b> — everything below is simulated (no real API calls, no real money).
+    Add your API token in <a href="#/settings">Settings</a> to go live.
+    <span style="display:flex;gap:8px;margin-top:10px"><button class="btn sm" data-act="demo-exit">Exit demo</button><a class="btn sm ghost" href="#/settings">Settings</a></span>
+  </div>`;
+}
+
 /* ---------------- router ---------------- */
 function go(route) { location.hash = '#/' + route; }
 window.addEventListener('hashchange', () => {
@@ -199,10 +215,16 @@ window.addEventListener('hashchange', () => {
 
 const routes = {};
 function render() {
-  const y = window.scrollY;
-  const r = routes[AppState.route] || routes.dashboard;
-  $('#view').innerHTML = r.html();
-  if (r.after) r.after();
+  const y = window.scrollY || 0;
+  try {
+    const r = routes[AppState.route] || routes.dashboard;
+    $('#view').innerHTML = (AppState.demo ? demoBannerHtml() : '') + r.html();
+    const p = r.after && r.after();
+    if (p && typeof p.catch === 'function') p.catch((err) => console.warn('after() error:', err));
+  } catch (err) {
+    console.error('render error:', err);
+    $('#view').innerHTML = '<div class="banner-note" style="border-color:rgba(248,113,113,.4)">⚠️ Page failed to render: ' + esc((err && err.message) || err) + '</div>';
+  }
   window.scrollTo(0, y);
   updateNav();
   tick();
@@ -271,7 +293,7 @@ routes.dashboard = {
   },
   async after() {
     const jobs = [];
-    if (AppState.token) {
+    if (AppState.token || AppState.demo) {
       jobs.push(ensureServices().catch(e => { AppState.servicesErr = e; }));
       jobs.push(ensureAccountsQuick().catch(() => {}));
     } else if (!AppState.health || now() - AppState.health.at > 60e3) {
@@ -294,8 +316,9 @@ function onboardingHtml() {
         <li><b>Start earning:</b> open the Earn tab → get an order → do the action → tap Done. Paid instantly. 💸</li>
       </ol>
       <p class="hint">বাংলা: PR.SOCIAL এ লগইন করে Support-এ API key চান → Settings-এ বসান → Accounts ট্যাবে নিজের অ্যাকাউন্ট যোগ করেন → Earn ট্যাবে টাস্ক কমপ্লিট করে ইনকাম করেন।</p>
-      <div style="display:flex;gap:10px;margin-top:14px">
+      <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
         <button class="btn primary" data-act="nav-go" data-route="settings">Open Settings</button>
+        <button class="btn success" data-act="demo-on">🎬 Try demo mode</button>
         <a class="btn ghost" href="https://api.pr.social/docs/worker" target="_blank" rel="noopener">API docs ↗</a>
       </div>
     </section>`;
@@ -600,7 +623,7 @@ routes.services = {
     return `
       <section class="card">
         <div class="card-head"><h3>All services</h3><button class="linkish" data-act="refresh-services">↻ Refresh</button></div>
-        <input class="search" id="svc-search" placeholder="Search name / platform / action…" oninput="filterServices()"/>
+        <input class="search" id="svc-search" placeholder="Search name / platform / action…"/>
         <div class="chips" id="svc-chips"></div>
         <div id="svc-list"></div>
       </section>
@@ -615,6 +638,11 @@ routes.services = {
 let svcChip = 'all';
 function renderServiceList() {
   const wrap = $('#svc-list'); if (!wrap) return;
+  const search = $('#svc-search');
+  if (search && !search.dataset.bound) {
+    search.dataset.bound = '1';
+    search.addEventListener('input', renderServiceList);
+  }
   const q = (($('#svc-search') || {}).value || '').toLowerCase();
   const services = AppState.services;
   const platforms = ['all'].concat(Array.from(new Set(services.map(s => s.platform))).sort());
@@ -648,7 +676,7 @@ function filterServices() { renderServiceList(); }
 routes.accounts = {
   html() {
     let html = '';
-    if (!AppState.token) html += `<div class="banner-note">Add your API token in <a href="#/settings">Settings</a> first — then link your accounts here.</div>`;
+    if (!AppState.token && !AppState.demo) html += `<div class="banner-note">Add your API token in <a href="#/settings">Settings</a> first — then link your accounts here.</div>`;
     html += `
       <section class="card">
         <div class="card-head"><h3>Link accounts</h3><span class="small muted">${AppState.accountsTotal ? fmtNum(AppState.accountsTotal) + ' active' : ''}</span></div>
@@ -683,12 +711,12 @@ routes.accounts = {
     return html;
   },
   async after() {
-    if (AppState.token) loadAccountsPage(true).catch(e => handleApiError(e));
+    if (AppState.token || AppState.demo) loadAccountsPage(true).catch(e => handleApiError(e));
   },
 };
 
 async function loadAccountsPage(reset) {
-  if (!AppState.token) return;
+  if (!AppState.token && !AppState.demo) return;
   if (reset) { AppState.accounts = []; AppState.accountsTotal = 0; }
   const data = await api('/accounts', {
     params: {
@@ -745,7 +773,7 @@ routes.traffic = {
     return html;
   },
   async after() {
-    if (AppState.token) {
+    if (AppState.token || AppState.demo) {
       try { await loadTrafficData(); } catch (e) { AppState.trafficErr = e; }
       if (AppState.trafficTab === 'taken') { try { await loadTrafficTaken(); } catch (e) { handleApiError(e); } }
       if (AppState.route === 'traffic') { $('#traffic-body').innerHTML = trafficBodyHtml(); tick(); }
@@ -906,6 +934,7 @@ routes.settings = {
           <input name="proxy" value="${esc(AppState.proxy)}" placeholder="https://corsproxy.io/?url=" spellcheck="false"/>
           <p class="hint">The token is stored only in this browser and sent only to api.pr.social. Prefer a proxy you trust — it would see your token.</p>
           <div class="checkline"><input type="checkbox" name="autonext" ${AppState.autoNext ? 'checked' : ''}/> <span>Auto-fetch the next order after a completed one</span></div>
+          <div class="checkline"><input type="checkbox" name="demo" ${AppState.demo ? 'checked' : ''}/> <span>Demo Mode — simulated data, no real API (explore before your key arrives)</span></div>
           <label class="f">Theme</label>
           <select name="theme">
             <option value="dark" ${AppState.theme === 'dark' ? 'selected' : ''}>Dark</option>
@@ -942,6 +971,8 @@ routes.settings = {
    ============================================================ */
 const actions = {
   'nav-go': (el) => go(el.dataset.route),
+  'demo-on': () => { AppState.demo = true; LS.set('demo', true); toast('🎬 Demo Mode on — explore the full flow with simulated data', 'success'); go('dashboard'); render(); },
+  'demo-exit': () => { AppState.demo = false; LS.set('demo', false); toast('Demo Mode off — add your API token in Settings to go live.', 'info'); render(); },
   'open-sheet': () => { $('#sheet').hidden = false; },
   'close-sheet': () => { $('#sheet').hidden = true; },
   'sheet-go': (el) => { $('#sheet').hidden = true; go(el.dataset.route); },
@@ -1032,20 +1063,26 @@ const actions = {
 
 const forms = {
   'settings': (f) => {
-    AppState.token = f.token.value.trim();
-    AppState.proxy = f.proxy.value.trim();
-    AppState.theme = f.theme.value;
-    AppState.autoNext = f.autonext.checked;
+    const g = (n) => { const el = f.elements[n]; return el ? el.value : ''; };
+    const gc = (n) => { const el = f.elements[n]; return !!el && el.checked; };
+    AppState.token = g('token').trim();
+    AppState.proxy = g('proxy').trim();
+    AppState.theme = g('theme') || 'dark';
+    AppState.autoNext = gc('autonext');
+    const wantDemo = gc('demo');
+    AppState.demo = AppState.token ? false : wantDemo;
+    LS.set('demo', AppState.demo);
     saveToken(); saveSettings();
     document.documentElement.dataset.theme = AppState.theme;
-    toast('Saved ✓', 'success');
+    toast('Saved ✓' + (AppState.demo ? ' · 🎬 Demo Mode ON' : AppState.token ? ' · live API' : ''), 'success');
     pingHealth();
     render();
   },
   'add-accounts': async (f) => {
-    const platform = f.platform.value.trim();
-    const lines = f.usernames.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 1000);
-    const country = (f.country.value || '').trim().toUpperCase();
+    const E = f.elements;
+    const platform = E.platform.value.trim();
+    const lines = E.usernames.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 1000);
+    const country = (E.country.value || '').trim().toUpperCase();
     const box = $('#add-result');
     if (!lines.length) { box.innerHTML = '<div class="banner-note" style="border-color:rgba(248,113,113,.4);margin-top:10px">Enter at least one username.</div>'; return; }
     const usernames = lines.map(l => country ? { username: l, country } : l);
@@ -1066,7 +1103,7 @@ const forms = {
         ${(d.invalid && d.invalid.length) ? `<div class="banner-note" style="border-color:rgba(251,191,36,.4);margin-top:8px">⚠ invalid: ${esc(d.invalid.join(', '))}</div>` : ''}
         ${(d.limit_reached && d.limit_reached.length) ? `<div class="banner-note" style="border-color:rgba(251,191,36,.4);margin-top:8px">⚠ cap reached for: ${esc(d.limit_reached.join(', '))}</div>` : ''}
         ${d.check_mode ? '<p class="hint">Accounts must pass the quality check before they get orders — watch the Accounts list below.</p>' : ''}`;
-      f.usernames.value = '';
+      E.usernames.value = '';
       delete AppState.accByPlatform[platform];
       await loadAccountsPage(true);
     } catch (e) {
@@ -1130,3 +1167,4 @@ setInterval(tick, 1000);
 document.documentElement.dataset.theme = AppState.theme;
 render();
 pingHealth();
+})();

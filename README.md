@@ -21,6 +21,8 @@ Pull orders (follow / like / subscribe / view …), complete them with your own 
 
 Worker-API rules are built in: **600 s assignment TTL** countdown, `retry_after` cooldowns on `empty`/`flood`, idempotent reporting, per-item error handling.
 
+🎬 **Demo Mode** — before your API key arrives, the whole app runs on a built-in simulator (mock services, accounts, orders, traffic & earnings) so every tab is fully explorable. Toggle it in Settings, or tap "Try demo mode" on the welcome card. Saving a token automatically switches you to the live API.
+
 ## 🚀 Getting started
 
 1. **Get an API key** — sign in on [PR.SOCIAL](https://pr.social) and [ask Support](https://pr.social/support?do=new&topic=api_key&for=worker) (ticket topic *API key*). Keys start with `prsa_`.
