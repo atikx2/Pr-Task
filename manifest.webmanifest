@@ -1,0 +1,12 @@
+{
+  "name": "PR Earn — Personal Earning Dashboard",
+  "short_name": "PR Earn",
+  "description": "Complete tasks, deliver traffic, track earnings — PR.SOCIAL worker dashboard.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
