@@ -1,0 +1,1132 @@
+/* ============================================================
+   PR Earn — app logic (vanilla JS, mobile-first SPA)
+   Personal earning dashboard for the PR.SOCIAL worker API.
+   ============================================================ */
+'use strict';
+
+/* ---------------- helpers ---------------- */
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const esc = (s) => String(s === undefined || s === null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const fmtUSD = (v) => {
+  v = Number(v) || 0;
+  return '$' + (v > 0 && v < 0.01 ? v.toFixed(4) : v.toFixed(2));
+};
+const fmtNum = (v) => Number(v || 0).toLocaleString('en-US');
+const now = () => Date.now();
+const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3, TTL = 600e3;
+const api = (p, o) => window.PR.Api.api(p, o);
+const ApiError = window.PR.Api.ApiError;
+const errText = window.PR.Api.errText;
+
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('prearn_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('prearn_' + k, JSON.stringify(v)); } catch (e) {} },
+  del(k) { try { localStorage.removeItem('prearn_' + k); } catch (e) {} },
+};
+
+function fmtDur(s) {
+  s = Math.max(0, Math.floor(s));
+  if (s >= 3600) return Math.floor(s / 3600) + ':' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function timeAgo(ts) {
+  if (!ts || isNaN(ts)) return '—';
+  const d = now() - ts;
+  if (isNaN(d) || d < 0) return '—';
+  if (d < MIN) return 'just now';
+  if (d < HOUR) return Math.floor(d / MIN) + 'm ago';
+  if (d < DAY) return Math.floor(d / HOUR) + 'h ago';
+  return Math.floor(d / DAY) + 'd ago';
+}
+function host(url) { try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return url; } }
+
+/* ---------------- state ---------------- */
+const AppState = window.AppState = {
+  token: LS.get('token', ''),
+  proxy: LS.get('proxy', ''),
+  theme: LS.get('theme', 'dark'),
+  autoNext: LS.get('autoNext', false),
+  earnMode: LS.get('earnMode', 'single'),
+  activeServiceId: LS.get('activeServiceId', null),
+  earnAccount: LS.get('earnAccount', '__auto'),
+  services: [], servicesAt: 0, servicesErr: null,
+  accounts: [], accountsTotal: 0, accountsAt: 0, accountsErr: null,
+  accByPlatform: {}, // platform -> {at, list}
+  trafficServices: [], trafficOrders: [], trafficTaken: [],
+  trafficAt: 0, trafficErr: null, trafficTab: LS.get('trafficTab', 'orders'),
+  trafficServiceFilter: LS.get('trafficServiceFilter', ''),
+  cooldownUntil: 0,
+  serviceCd: (() => { const c = LS.get('serviceCd', {}); Object.keys(c).forEach(k => { if (c[k] < now()) delete c[k]; }); return c; })(),
+  task: null,          // current single assignment
+  queue: [],           // batch assignments
+  earnings: LS.get('earnings', []),
+  health: null,
+  netHint: false,
+  route: (location.hash || '').replace(/^#\/?/, '') || 'dashboard',
+};
+window.PR_STATE_SAVED_KEYS = { saveCd: true };
+
+function saveToken() { LS.set('token', AppState.token); }
+function saveSettings() {
+  LS.set('proxy', AppState.proxy); LS.set('theme', AppState.theme);
+  LS.set('autoNext', AppState.autoNext); LS.set('earnMode', AppState.earnMode);
+  LS.set('activeServiceId', AppState.activeServiceId); LS.set('earnAccount', AppState.earnAccount);
+  LS.set('trafficTab', AppState.trafficTab); LS.set('trafficServiceFilter', AppState.trafficServiceFilter);
+}
+
+/* ---------------- earnings log ---------------- */
+function addEarning(type, amount, meta) {
+  AppState.earnings.unshift(Object.assign({ ts: now(), type, amount: Number(amount) || 0 }, meta || {}));
+  if (AppState.earnings.length > 3000) AppState.earnings.length = 3000;
+  LS.set('earnings', AppState.earnings);
+}
+function startOfToday() { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); }
+function startOfDaysAgo(n) { return startOfToday() - n * DAY; }
+function sumRange(from, to) {
+  return AppState.earnings.filter(e => e.ts >= from && e.ts <= to).reduce((s, e) => s + (e.amount || 0), 0);
+}
+function countRange(from, to) { return AppState.earnings.filter(e => e.ts >= from && e.ts <= to).length; }
+
+/* ---------------- cooldowns ---------------- */
+function cdGlobalRemain() { return Math.max(0, AppState.cooldownUntil - now()); }
+function cdServiceRemain(id) { return Math.max(0, (AppState.serviceCd[id] || 0) - now()); }
+function cdEarnRemain() {
+  const g = cdGlobalRemain();
+  const s = AppState.activeServiceId ? cdServiceRemain(AppState.activeServiceId) : 0;
+  return Math.max(g, s);
+}
+function setCdGlobal(sec) { AppState.cooldownUntil = now() + (Number(sec) || 60) * 1000; }
+function setCdService(id, sec) {
+  AppState.serviceCd[id] = now() + (Number(sec) || 60) * 1000;
+  LS.set('serviceCd', AppState.serviceCd);
+}
+
+/* ---------------- toasts / fx ---------------- */
+function toast(msg, type) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type || 'info');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 3200);
+  setTimeout(() => el.remove(), 3600);
+}
+function celebrate(text) {
+  const el = document.createElement('div');
+  el.className = 'float-pay';
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 1400);
+}
+function setNet(state) {
+  const dot = $('#net-dot');
+  if (dot) dot.className = 'net-dot ' + (state || '');
+}
+function handleApiError(e, opts) {
+  opts = opts || {};
+  if (!(e instanceof ApiError)) { toast(String((e && e.message) || e), 'error'); return; }
+  if (e.code === 'flood' && e.retryAfter) setCdGlobal(e.retryAfter);
+  if (e.code === 'network') AppState.netHint = true;
+  if (e.code === 'api_token_invalid') setNet('bad');
+  if (!opts.silent) toast(errText(e.code, e.retryAfter), e.code === 'empty' ? 'info' : 'error');
+  if (e.code === 'api_token_invalid' && AppState.route !== 'settings') go('settings');
+}
+
+/* ---------------- data loaders ---------------- */
+async function ensureServices(force) {
+  if (!force && AppState.services.length && now() - AppState.servicesAt < 60e3) return AppState.services;
+  const data = await api('/services');
+  AppState.services = data.services || [];
+  AppState.servicesAt = now();
+  AppState.servicesErr = null;
+  return AppState.services;
+}
+function serviceById(id) { return AppState.services.find(s => Number(s.service_id) === Number(id)); }
+
+async function ensureAccountsQuick(force) {
+  if (!force && AppState.accounts.length && now() - AppState.accountsAt < 45e3) return AppState.accounts;
+  const data = await api('/accounts', { params: { status: 'active', page: 1, limit: 100 } });
+  AppState.accounts = data.accounts || [];
+  AppState.accountsTotal = data.total || AppState.accounts.length;
+  AppState.accountsAt = now();
+  return AppState.accounts;
+}
+async function ensureAccountsFor(platform, force) {
+  const c = AppState.accByPlatform[platform];
+  if (!force && c && now() - c.at < 45e3) return c.list;
+  const data = await api('/accounts', { params: { platform, status: 'active', page: 1, limit: 500 } });
+  AppState.accByPlatform[platform] = { at: now(), list: data.accounts || [] };
+  return AppState.accByPlatform[platform].list;
+}
+function eligibleAccounts(list) {
+  return (list || []).filter(a =>
+    a.status === 'active' && a.check_status !== 'failed' && a.check_status !== 'pending');
+}
+
+async function loadTrafficData(force) {
+  if (!force && now() - AppState.trafficAt < 30e3) return;
+  const [ts, orders] = await Promise.all([
+    api('/traffic/services'),
+    api('/traffic/orders', { params: AppState.trafficServiceFilter ? { service_ids: AppState.trafficServiceFilter, limit: 100 } : { limit: 100 } }),
+  ]);
+  AppState.trafficServices = ts.services || [];
+  AppState.trafficOrders = orders.orders || [];
+  AppState.trafficAt = now();
+  AppState.trafficErr = null;
+}
+async function loadTrafficTaken() {
+  const d = await api('/traffic/taken');
+  AppState.trafficTaken = d.orders || [];
+}
+async function pingHealth() {
+  try {
+    const h = await api('/health');
+    AppState.health = Object.assign({}, h, { at: now() });
+    if (h && h.ok) setNet(h.redis === false ? 'warn' : 'ok');
+    else setNet('warn');
+  } catch (e) { setNet('bad'); }
+}
+
+/* ---------------- router ---------------- */
+function go(route) { location.hash = '#/' + route; }
+window.addEventListener('hashchange', () => {
+  AppState.route = (location.hash || '').replace(/^#\/?/, '') || 'dashboard';
+  if (AppState.route === 'more') AppState.route = 'dashboard';
+  render();
+});
+
+const routes = {};
+function render() {
+  const y = window.scrollY;
+  const r = routes[AppState.route] || routes.dashboard;
+  $('#view').innerHTML = r.html();
+  if (r.after) r.after();
+  window.scrollTo(0, y);
+  updateNav();
+  tick();
+}
+function updateNav() {
+  $$('#bottomnav .navbtn').forEach(b => {
+    b.classList.toggle('active', b.dataset.route === AppState.route);
+  });
+}
+
+/* ============================================================
+   PAGE: dashboard
+   ============================================================ */
+let _dashStamp = '';
+routes.dashboard = {
+  html() {
+    const today0 = startOfToday();
+    const earnedToday = sumRange(today0, now());
+    const tasksToday = countRange(today0, now());
+    const earned7 = sumRange(startOfDaysAgo(6), now());
+    const earnedAll = AppState.earnings.reduce((s, e) => s + (e.amount || 0), 0);
+    const openOrders = AppState.services.reduce((s, x) => s + (Number(x.available) || 0), 0);
+    const hour = new Date().getHours();
+    const greet = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+    const recent = AppState.earnings.slice(0, 6);
+
+    let html = '';
+    if (!AppState.token) html += onboardingHtml();
+
+    html += `
+      <section class="hero card">
+        <div class="hero-label">${greet} — today's earnings</div>
+        <div class="hero-amount">${fmtUSD(earnedToday)}</div>
+        <div class="hero-sub">${tasksToday} task${tasksToday === 1 ? '' : 's'} completed today · all time ${fmtUSD(earnedAll)}</div>
+        <div class="hero-actions">
+          <button class="btn primary" data-act="nav-go" data-route="earn">⚡ Start earning</button>
+          <a class="btn ghost" href="#/history">History</a>
+        </div>
+      </section>
+      <div class="stat-grid">
+        <div class="stat"><div class="k">Last 7 days</div><div class="v accent">${fmtUSD(earned7)}</div></div>
+        <div class="stat"><div class="k">Open orders</div><div class="v">${AppState.services.length ? fmtNum(openOrders) : '…'}</div></div>
+        <div class="stat"><div class="k">Active accounts</div><div class="v">${AppState.accounts.length || AppState.accountsTotal ? fmtNum(AppState.accountsTotal || AppState.accounts.length) : '…'}</div></div>
+        <div class="stat"><div class="k">Services live</div><div class="v">${AppState.services.length ? fmtNum(AppState.services.length) : '…'}</div></div>
+      </div>`;
+
+    html += `
+      <section class="card">
+        <div class="card-head"><h3>Recent activity</h3><a href="#/history">View all</a></div>
+        ${recent.length ? recent.map(historyItemHtml).join('') : '<div class="empty">No earnings yet — complete your first task in the Earn tab ⚡</div>'}
+      </section>`;
+
+    const h = AppState.health;
+    html += `
+      <section class="card">
+        <div class="card-head"><h3>API status</h3><button class="linkish" data-act="health-refresh">Refresh</button></div>
+        ${h ? `
+          <div class="kv"><span class="k">Service</span><span class="v">${esc(h.service || '—')}</span></div>
+          <div class="kv"><span class="k">Version</span><span class="v">${esc(h.version || '—')}</span></div>
+          <div class="kv"><span class="k">Order engine (Redis)</span><span class="v">${h.redis === false ? '⚠ down' : '✓ up'}</span></div>
+          <div class="kv"><span class="k">Checked</span><span class="v">${timeAgo(h.at)}</span></div>
+        ` : '<div class="empty">Checking…</div>'}
+      </section>
+      <div class="footer-note">PR Earn v1.0 · <a href="https://api.pr.social/docs/worker" target="_blank" rel="noopener">Worker API docs</a></div>`;
+    return html;
+  },
+  async after() {
+    const jobs = [];
+    if (AppState.token) {
+      jobs.push(ensureServices().catch(e => { AppState.servicesErr = e; }));
+      jobs.push(ensureAccountsQuick().catch(() => {}));
+    } else if (!AppState.health || now() - AppState.health.at > 60e3) {
+      jobs.push(pingHealth());
+    }
+    await Promise.all(jobs);
+    const stamp = AppState.servicesAt + ':' + AppState.accountsAt + ':' + (AppState.health && AppState.health.at || 0);
+    if (AppState.route === 'dashboard' && stamp !== _dashStamp) { _dashStamp = stamp; render(); }
+  },
+};
+
+function onboardingHtml() {
+  return `
+    <section class="card onboarding">
+      <h3>👋 Welcome — set up in 2 minutes</h3>
+      <ol class="steps" style="margin-top:10px">
+        <li><b>Get your API key:</b> sign in on PR.SOCIAL and <a href="https://pr.social/support?do=new&amp;topic=api_key&amp;for=worker" target="_blank" rel="noopener">ask Support for a key</a> (ticket topic “API key”). It starts with <code>prsa_</code>.</li>
+        <li><b>Paste it in Settings</b> — everything is stored only on this device.</li>
+        <li><b>Link your accounts</b> in the Accounts tab, wait for the check to pass.</li>
+        <li><b>Start earning:</b> open the Earn tab → get an order → do the action → tap Done. Paid instantly. 💸</li>
+      </ol>
+      <p class="hint">বাংলা: PR.SOCIAL এ লগইন করে Support-এ API key চান → Settings-এ বসান → Accounts ট্যাবে নিজের অ্যাকাউন্ট যোগ করেন → Earn ট্যাবে টাস্ক কমপ্লিট করে ইনকাম করেন।</p>
+      <div style="display:flex;gap:10px;margin-top:14px">
+        <button class="btn primary" data-act="nav-go" data-route="settings">Open Settings</button>
+        <a class="btn ghost" href="https://api.pr.social/docs/worker" target="_blank" rel="noopener">API docs ↗</a>
+      </div>
+    </section>`;
+}
+
+function historyItemHtml(e) {
+  const label = e.type === 'traffic'
+    ? 'Traffic delivered' + (e.order_id ? ' · #' + e.order_id : '')
+    : (e.action || 'task') + (e.platform ? ' · ' + e.platform : '') + (e.order_id ? ' · #' + e.order_id : '');
+  return `
+    <div class="history-item">
+      <div class="what">
+        <div class="l1">${esc(label)}</div>
+        <div class="l2">${e.account ? '@' + esc(e.account) + ' · ' : ''}${timeAgo(e.ts)}</div>
+      </div>
+      <div class="amt">+${fmtUSD(e.amount)}</div>
+    </div>`;
+}
+
+/* ============================================================
+   PAGE: earn
+   ============================================================ */
+let _earnStamp = '';
+routes.earn = {
+  html() {
+    let html = '';
+    if (AppState.netHint) {
+      html += `<div class="banner-note">⚠️ Seeing network errors? The API may block direct browser calls — set a <b>CORS proxy</b> in <a href="#/settings">Settings</a>.</div>`;
+    }
+    html += `
+      <div class="seg">
+        <button class="${AppState.earnMode === 'single' ? 'active' : ''}" data-act="set-mode" data-mode="single">Single</button>
+        <button class="${AppState.earnMode === 'batch' ? 'active' : ''}" data-act="set-mode" data-mode="batch">Batch (fleet)</button>
+      </div>
+      <section class="card">
+        <div class="card-head"><h3>1 · Pick a service</h3><button class="linkish" data-act="refresh-services">↻ Refresh</button></div>
+        ${serviceSelectHtml('earn-service')}
+        <div id="svc-meta" class="small muted" style="margin-top:8px">${svcMetaHtml()}</div>
+      </section>`;
+
+    const cd = cdEarnRemain();
+    if (cd > 0 && AppState.activeServiceId) {
+      html += `
+        <div class="cd-banner">⏳ Cooldown — polling now answers flood. Next try in
+          <span class="ttl" data-cdto="${now() + cd}" data-kind="cd">${fmtDur(cd / 1000)}</span>
+        </div>`;
+    }
+
+    if (AppState.earnMode === 'single') {
+      html += `
+        <section class="card">
+          <div class="card-head"><h3>2 · Pick account &amp; get order</h3></div>
+          <label class="f">Account</label>
+          <div id="earn-account-wrap"><select id="earn-account"><option value="__auto">Auto (least recently used)</option><option value="">Loading accounts…</option></select></div>
+          <button class="btn primary block" style="margin-top:12px" data-act="get-order" ${cd > 0 || !AppState.activeServiceId ? 'disabled' : ''}>🎯 Get order</button>
+          <p class="hint">The order is assigned to this account for <b>10 minutes</b> — do the action and tap Done before it expires.</p>
+        </section>`;
+    } else {
+      html += `
+        <section class="card">
+          <div class="card-head"><h3>2 · Batch pull (up to 200)</h3></div>
+          <label class="f">How many orders</label>
+          <input id="batch-count" type="number" min="1" max="200" value="10" inputmode="numeric"/>
+          <button class="btn primary block" style="margin-top:12px" data-act="get-batch" ${cd > 0 || !AppState.activeServiceId ? 'disabled' : ''}>⚡ Get orders</button>
+          <p class="hint">Server picks your free eligible accounts automatically. Each order is paid separately — same order can appear for several accounts.</p>
+        </section>`;
+    }
+
+    if (AppState.task) {
+      const t = AppState.task;
+      const until = t.issuedAt + TTL;
+      html += `
+        <section class="card task">
+          <div class="task-top">
+            <span class="badge platform">${esc(t.platform || '')}</span>
+            <span class="badge action">${esc(t.action || 'task')}</span>
+            <span class="ttl" data-cdto="${until}" data-kind="ttl">${fmtDur((until - now()) / 1000)}</span>
+          </div>
+          <div class="task-reward">${fmtUSD(t.reward)}</div>
+          <div class="task-url"><span class="u">${esc(host(t.url))}</span><a class="btn sm primary" href="${esc(t.url)}" target="_blank" rel="noopener">Open ↗</a></div>
+          <div class="task-acc">with account <code>@${esc(t.account)}</code></div>
+          <div class="task-actions">
+            <button class="btn success" data-act="task-done">✓ Done</button>
+            <button class="btn ghost" data-act="task-skip">Skip</button>
+            <button class="btn danger" data-act="task-broken">Broken</button>
+          </div>
+          <p class="hint">Open the link, do the <b>${esc(t.action || 'action')}</b> with this account, then tap ✓ Done (paid instantly). Skip = you can't do it · Broken = dead link.</p>
+        </section>`;
+    } else if (AppState.earnMode === 'single' && AppState.activeServiceId) {
+      html += `<div class="empty card">No active order — tap <b>Get order</b> above to pull work 🎯</div>`;
+    }
+
+    if (AppState.earnMode === 'batch' && AppState.queue.length) {
+      const working = AppState.queue.filter(q => q.status === 'working').length;
+      html += `
+        <section class="card">
+          <div class="card-head"><h3>Queue · ${AppState.queue.length} order${AppState.queue.length === 1 ? '' : 's'}</h3><button class="linkish" data-act="clear-finished">Clear finished</button></div>
+          <p class="hint" style="margin:0 0 6px">${working} working — open each link, do the action, tap Done (each Done reports &amp; pays).</p>
+          ${AppState.queue.map((q, i) => queueItemHtml(q, i)).join('')}
+        </section>`;
+    }
+    return html;
+  },
+  async after() {
+    try { await ensureServices(); } catch (e) { AppState.servicesErr = e; }
+    const svc = serviceById(AppState.activeServiceId);
+    if (svc) {
+      try {
+        const list = eligibleAccounts(await ensureAccountsFor(svc.platform));
+        const wrap = $('#earn-account-wrap');
+        if (wrap) {
+          const opts = ['<option value="__auto">Auto (least recently used)</option>']
+            .concat(list.map(a => `<option value="${esc(a.username)}">@${esc(a.username)} · ${a.tasks_completed || 0} done</option>`));
+          wrap.innerHTML = `<select id="earn-account">${opts.join('')}</select>`;
+          $('#earn-account').value = AppState.earnAccount;
+          $('#earn-account').addEventListener('change', (e) => {
+            AppState.earnAccount = e.target.value; saveSettings();
+          });
+        }
+      } catch (e) { handleApiError(e); }
+    }
+    const stamp = AppState.servicesAt + ':' + Object.keys(AppState.accByPlatform).map(k => AppState.accByPlatform[k].at).join(',');
+    if (AppState.route === 'earn' && stamp !== _earnStamp) { _earnStamp = stamp; render(); }
+  },
+};
+
+function serviceSelectHtml(id) {
+  const groups = {};
+  AppState.services.forEach(s => { (groups[s.platform] = groups[s.platform] || []).push(s); });
+  let opts = `<option value="" ${!AppState.activeServiceId ? 'selected' : ''}>— select a service —</option>`;
+  Object.keys(groups).sort().forEach(p => {
+    opts += `<optgroup label="${esc(p)}">` + groups[p].map(s =>
+      `<option value="${s.service_id}" ${Number(s.service_id) === Number(AppState.activeServiceId) ? 'selected' : ''}>${esc(s.name)} · ${fmtUSD(s.reward)} · ${s.available || 0} open</option>`
+    ).join('') + '</optgroup>';
+  });
+  if (!AppState.services.length) opts += '<option value="" disabled>' + (AppState.token ? 'Loading services…' : 'Add API token first') + '</option>';
+  return `<select id="${id}" data-change="svc-change">${opts}</select>`;
+}
+
+function svcMetaHtml() {
+  const s = serviceById(AppState.activeServiceId);
+  if (!s) return 'Pick a service to see reward & open orders.';
+  return `reward <b>${fmtUSD(s.reward)}</b> · <b>${s.available || 0}</b> open orders · pause <b>${s.delay || 0}s</b> between actions on one account`;
+}
+
+function queueItemHtml(q, i) {
+  return `
+    <div class="q-item ${q.status === 'done' ? 'done' : ''}">
+      <div class="q-top">
+        <span class="badge action">${esc(q.action || '')}</span>
+        <span class="q-reward">+${fmtUSD(q.reward)}</span>
+      </div>
+      <div class="task-url" style="margin:8px 0 0">
+        <span class="u">${esc(host(q.url))} · <code>@${esc(q.account)}</code></span>
+        <a class="btn sm" href="${esc(q.url)}" target="_blank" rel="noopener">Open ↗</a>
+      </div>
+      ${q.status === 'working' ? `
+        <div class="q-actions">
+          <button class="btn success sm" data-act="batch-done" data-idx="${i}">✓ Done</button>
+          <button class="btn ghost sm" data-act="batch-skip" data-idx="${i}">Skip</button>
+        </div>` : `<div class="subline">${q.status === 'done' ? '✓ paid' : q.status}</div>`}
+    </div>`;
+}
+
+async function currentEarnAccount(svc) {
+  const val = AppState.earnAccount;
+  if (val && val !== '__auto') return val;
+  const list = eligibleAccounts(await ensureAccountsFor(svc.platform));
+  if (!list.length) throw new ApiError('account_not_linked');
+  const sorted = list.slice().sort((a, b) => {
+    const ta = a.last_task_at ? new Date(String(a.last_task_at).replace(' ', 'T')).getTime() || 0 : 0;
+    const tb = b.last_task_at ? new Date(String(b.last_task_at).replace(' ', 'T')).getTime() || 0 : 0;
+    return ta - tb;
+  });
+  return sorted[0].username;
+}
+
+async function fetchSingleOrder() {
+  const svcId = Number(AppState.activeServiceId);
+  if (!svcId) return toast('Pick a service first.', 'info');
+  const svc = serviceById(svcId);
+  if (!svc) return toast('Service not found — refresh services.', 'error');
+  setBusy('[data-act="get-order"]', true);
+  try {
+    const acc = await currentEarnAccount(svc);
+    const data = await api('/getOrder', { params: { service_id: svcId, account_identity: acc } });
+    const r = data.response || {};
+    if (!r.id) throw new ApiError('server_error');
+    AppState.task = {
+      order_id: r.id, url: r.url, account: acc, reward: r.reward || svc.reward,
+      service_id: svcId, platform: r.platform || svc.platform, action: r.action || svc.action,
+      issuedAt: now(),
+    };
+    AppState.earnAccount = acc; saveSettings();
+    toast('Order assigned — you have 10 minutes ⏱', 'info');
+    render();
+  } catch (e) {
+    if (e.code === 'empty') setCdService(svcId, e.retryAfter || 60);
+    if (e.code === 'flood' && e.retryAfter) setCdService(svcId, e.retryAfter);
+    handleApiError(e);
+    render();
+  }
+}
+
+async function completeSingleTask() {
+  const t = AppState.task;
+  if (!t) return;
+  setBusy('[data-act="task-done"]', true);
+  try {
+    const d = await api('/check', { params: { order_id: t.order_id, account_identity: t.account } });
+    const reward = (d && d.reward !== undefined) ? d.reward : t.reward;
+    addEarning('task', reward, { order_id: t.order_id, account: t.account, service_id: t.service_id, platform: t.platform, action: t.action });
+    celebrate('+' + fmtUSD(reward));
+    toast('Paid ' + fmtUSD(reward) + ' instantly ✓', 'success');
+    AppState.task = null;
+    if (AppState.autoNext) {
+      render();
+      const svc = serviceById(t.service_id);
+      const waitMs = Math.max(((svc && svc.delay) || 0) * 1000, 1500);
+      setTimeout(fetchSingleOrder, waitMs);
+    } else render();
+  } catch (e) {
+    if (e.code === 'order_not_taken' || e.code === 'completion_not_registered') AppState.task = null;
+    handleApiError(e);
+    render();
+  }
+}
+
+async function releaseSingleTask(kind) {
+  const t = AppState.task;
+  if (!t) return;
+  try {
+    await api(kind === 'cancel' ? '/cancel' : '/ignore', { params: { order_id: t.order_id, account_identity: t.account } });
+    toast(kind === 'cancel' ? 'Reported broken & released.' : 'Skipped — slot freed.', 'info');
+  } catch (e) { handleApiError(e, { silent: e.code === 'order_not_taken' }); }
+  AppState.task = null;
+  render();
+}
+
+async function fetchBatch() {
+  const svcId = Number(AppState.activeServiceId);
+  if (!svcId) return toast('Pick a service first.', 'info');
+  const count = Math.min(200, Math.max(1, Number(($('#batch-count') || {}).value) || 10));
+  setBusy('[data-act="get-batch"]', true);
+  try {
+    const d = await api('/getOrders', { method: 'POST', body: { service_id: svcId, count } });
+    const items = (d.orders || []).map(o => ({
+      order_id: o.order_id, url: o.url, account: o.account, reward: o.reward,
+      service_id: svcId, issuedAt: now(), status: 'working',
+    }));
+    if (!items.length) toast('No orders issued.', 'info');
+    const seen = new Set(AppState.queue.map(q => q.order_id + '|' + q.account));
+    items.forEach(it => { if (!seen.has(it.order_id + '|' + it.account)) AppState.queue.push(it); });
+    if (items.length) toast(items.length + ' order' + (items.length === 1 ? '' : 's') + ' pulled — 10 min TTL ⏱', 'info');
+    render();
+  } catch (e) {
+    if (e.code === 'empty') setCdService(svcId, e.retryAfter || 60);
+    handleApiError(e);
+    render();
+  }
+}
+
+async function batchDone(idx) {
+  const it = AppState.queue[idx];
+  if (!it) return;
+  setBusy(`[data-act="batch-done"][data-idx="${idx}"]`, true);
+  try {
+    const d = await api('/report', { method: 'POST', body: { reports: [{ order_id: it.order_id, account: it.account }] } });
+    const res = (d.results || [])[0] || {};
+    if (res.ok) {
+      const reward = res.reward !== undefined ? res.reward : it.reward;
+      addEarning('task', reward, { order_id: it.order_id, account: it.account, service_id: it.service_id, action: 'batch' });
+      celebrate('+' + fmtUSD(reward));
+      it.status = 'done';
+    } else {
+      toast(errText(res.error), 'error');
+      if (res.error === 'order_not_taken' || res.error === 'completion_not_registered') it.status = 'expired';
+    }
+  } catch (e) { handleApiError(e); }
+  render();
+}
+async function batchSkip(idx) {
+  const it = AppState.queue[idx];
+  if (!it) return;
+  try { await api('/ignore', { params: { order_id: it.order_id, account_identity: it.account } }); } catch (e) {}
+  AppState.queue.splice(idx, 1);
+  render();
+}
+
+function setBusy(sel, on) {
+  const el = $(sel);
+  if (!el) return;
+  if (on) { el.dataset.label = el.textContent; el.textContent = 'Working…'; el.classList.add('busy'); el.disabled = true; }
+  else { el.classList.remove('busy'); el.disabled = false; if (el.dataset.label) el.textContent = el.dataset.label; }
+}
+
+/* ============================================================
+   PAGE: services
+   ============================================================ */
+routes.services = {
+  html() {
+    return `
+      <section class="card">
+        <div class="card-head"><h3>All services</h3><button class="linkish" data-act="refresh-services">↻ Refresh</button></div>
+        <input class="search" id="svc-search" placeholder="Search name / platform / action…" oninput="filterServices()"/>
+        <div class="chips" id="svc-chips"></div>
+        <div id="svc-list"></div>
+      </section>
+      <div class="footer-note">service_id from this list is what the order methods use · reward is per completed action (USD)</div>`;
+  },
+  async after() {
+    try { await ensureServices(); } catch (e) { AppState.servicesErr = e; handleApiError(e); }
+    renderServiceList();
+  },
+};
+
+let svcChip = 'all';
+function renderServiceList() {
+  const wrap = $('#svc-list'); if (!wrap) return;
+  const q = (($('#svc-search') || {}).value || '').toLowerCase();
+  const services = AppState.services;
+  const platforms = ['all'].concat(Array.from(new Set(services.map(s => s.platform))).sort());
+  const chips = $('#svc-chips');
+  if (chips) {
+    chips.innerHTML = platforms.map(p =>
+      `<button class="chip ${svcChip === p ? 'active' : ''}" data-act="svc-chip" data-p="${esc(p)}">${esc(p)}</button>`).join('');
+  }
+  if (!services.length) {
+    wrap.innerHTML = `<div class="empty">${AppState.servicesErr ? esc(errText(AppState.servicesErr.code || '')) : (AppState.token ? 'Loading…' : 'Add your API token in Settings first.')}</div>`;
+    return;
+  }
+  const rows = services.filter(s =>
+    (svcChip === 'all' || s.platform === svcChip) &&
+    (!q || (s.name + ' ' + s.platform + ' ' + s.action).toLowerCase().includes(q)));
+  wrap.innerHTML = rows.length ? rows.map(s => `
+    <div class="svc-row">
+      <div class="svc-main">
+        <div class="svc-name">${esc(s.name)}</div>
+        <div class="svc-meta"><span>#${s.service_id}</span><span>${esc(s.platform)} · ${esc(s.action)}</span><span>${s.available || 0} open</span><span>${s.delay || 0}s delay</span></div>
+      </div>
+      <div class="svc-reward">${fmtUSD(s.reward)}</div>
+      <button class="btn sm primary" data-act="use-service" data-id="${s.service_id}">Use</button>
+    </div>`).join('') : '<div class="empty">No services match.</div>';
+}
+function filterServices() { renderServiceList(); }
+
+/* ============================================================
+   PAGE: accounts
+   ============================================================ */
+routes.accounts = {
+  html() {
+    let html = '';
+    if (!AppState.token) html += `<div class="banner-note">Add your API token in <a href="#/settings">Settings</a> first — then link your accounts here.</div>`;
+    html += `
+      <section class="card">
+        <div class="card-head"><h3>Link accounts</h3><span class="small muted">${AppState.accountsTotal ? fmtNum(AppState.accountsTotal) + ' active' : ''}</span></div>
+        <form data-form="add-accounts">
+          <label class="f">Platform</label>
+          <select name="platform">
+            ${['instagram', 'tiktok', 'twitter', 'youtube', 'telegram', 'facebook', 'twitch', 'discord'].map(p => `<option value="${p}">${p}</option>`).join('')}
+          </select>
+          <label class="f">Usernames — one per line (name, @name or profile URL, up to 1000)</label>
+          <textarea name="usernames" placeholder="user_one&#10;@user_two&#10;https://www.instagram.com/user_three"></textarea>
+          <label class="f">Country (optional — 2 letters, e.g. BD / US; applies to all lines)</label>
+          <input name="country" placeholder="BD" maxlength="2" style="text-transform:uppercase"/>
+          <button class="btn primary block" style="margin-top:12px" type="submit">➕ Add accounts</button>
+        </form>
+        <div id="add-result"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Your accounts</h3><button class="linkish" data-act="accounts-refresh">↻</button></div>
+        <div class="filters">
+          <select data-change="accounts-filter" id="acc-f-platform">
+            <option value="">All platforms</option>
+            ${['instagram', 'tiktok', 'twitter', 'youtube', 'telegram', 'facebook', 'twitch', 'discord'].map(p => `<option value="${p}" ${AppState.accFilterPlatform === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+          <select data-change="accounts-filter" id="acc-f-status">
+            ${['active', 'unlinked', 'banned'].map(s => `<option value="${s}" ${(AppState.accFilterStatus || 'active') === s ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+        </div>
+        <div id="acc-list"><div class="empty">Loading…</div></div>
+        <button class="btn ghost block" style="margin-top:10px" data-act="accounts-loadmore" id="acc-more" hidden>Load more</button>
+      </section>
+      <p class="hint">check badges: <span class="badge ok">passed</span> gets orders · <span class="badge warn">pending</span> wait · <span class="badge bad">failed</span> never gets orders · <span class="badge info">skipped</span> platform not checkable. Re-adding the same usernames re-queues checks.</p>`;
+    return html;
+  },
+  async after() {
+    if (AppState.token) loadAccountsPage(true).catch(e => handleApiError(e));
+  },
+};
+
+async function loadAccountsPage(reset) {
+  if (!AppState.token) return;
+  if (reset) { AppState.accounts = []; AppState.accountsTotal = 0; }
+  const data = await api('/accounts', {
+    params: {
+      page: reset ? 1 : Math.floor(AppState.accounts.length / 100) + 1,
+      limit: 100,
+      platform: AppState.accFilterPlatform || '',
+      status: AppState.accFilterStatus || 'active',
+    },
+  });
+  const list = data.accounts || [];
+  AppState.accounts = reset ? list : AppState.accounts.concat(list);
+  AppState.accountsTotal = data.total || AppState.accounts.length;
+  renderAccountList();
+}
+function renderAccountList() {
+  const wrap = $('#acc-list'); if (!wrap) return;
+  const list = AppState.accounts;
+  if (!list.length) { wrap.innerHTML = '<div class="empty">No accounts yet — link your fleet above ⬆</div>'; }
+  else {
+    wrap.innerHTML = list.map(a => `
+      <div class="row-line">
+        <div style="min-width:0">
+          <div class="username">@${esc(a.username)}</div>
+          <div class="subline">${esc(a.platform)} · ${fmtNum(a.followers)} followers · ${fmtNum(a.posts)} posts · ${a.tasks_completed || 0} tasks · last ${timeAgo(a.last_task_at ? new Date(String(a.last_task_at).replace(' ', 'T')).getTime() : 0)}</div>
+          <div class="pill-row">
+            <span class="badge ${a.check_status === 'passed' ? 'ok' : a.check_status === 'failed' ? 'bad' : a.check_status === 'pending' ? 'warn' : 'info'}">${esc(a.check_status)}</span>
+            ${a.status !== 'active' ? `<span class="badge bad">${esc(a.status)}</span>` : ''}
+            ${a.check_reason ? `<span class="badge bad">${esc(String(a.check_reason).split(':')[0])}</span>` : ''}
+          </div>
+        </div>
+        <button class="btn sm danger" data-act="unlink-account" data-u="${esc(a.username)}" data-p="${esc(a.platform)}">Unlink</button>
+      </div>`).join('');
+  }
+  const more = $('#acc-more');
+  if (more) more.hidden = AppState.accounts.length >= AppState.accountsTotal;
+}
+
+/* ============================================================
+   PAGE: traffic
+   ============================================================ */
+routes.traffic = {
+  html() {
+    let html = '';
+    if (AppState.trafficErr && AppState.trafficErr.code === 'traffic_not_on_key') {
+      html += `<div class="banner-note">🚦 Website traffic is not enabled on your key — <a href="https://pr.social/support?do=new&amp;topic=api_key&amp;for=worker" target="_blank" rel="noopener">ask Support</a> to switch it on. Everything else still works.</div>`;
+    }
+    html += `
+      <div class="seg">
+        <button class="${AppState.trafficTab === 'orders' ? 'active' : ''}" data-act="traffic-tab" data-tab="orders">Open orders</button>
+        <button class="${AppState.trafficTab === 'taken' ? 'active' : ''}" data-act="traffic-tab" data-tab="taken">My work</button>
+      </div>
+      <div id="traffic-body">${trafficBodyHtml()}</div>
+      <p class="hint">Traffic is taken a whole order at a time — no accounts needed. Open the URL from the service's country/source, stay the required seconds, then report your running delivered total. Every report pays instantly; the last one carries <b>done</b>.</p>`;
+    return html;
+  },
+  async after() {
+    if (AppState.token) {
+      try { await loadTrafficData(); } catch (e) { AppState.trafficErr = e; }
+      if (AppState.trafficTab === 'taken') { try { await loadTrafficTaken(); } catch (e) { handleApiError(e); } }
+      if (AppState.route === 'traffic') { $('#traffic-body').innerHTML = trafficBodyHtml(); tick(); }
+    }
+  },
+};
+
+function trafficBodyHtml() {
+  if (AppState.trafficTab === 'orders') {
+    const sel = `<select data-change="traffic-filter">
+      <option value="">All traffic services</option>
+      ${AppState.trafficServices.map(s => `<option value="${s.service_id}" ${String(AppState.trafficServiceFilter) === String(s.service_id) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+    </select>`;
+    const rows = AppState.trafficOrders.length ? AppState.trafficOrders.map(o => {
+      const s = AppState.trafficServices.find(x => Number(x.service_id) === Number(o.service_id)) || {};
+      return `
+        <div class="row-line">
+          <div style="min-width:0">
+            <div class="username" style="font-size:13px">${esc(s.name || ('service #' + o.service_id))}</div>
+            <div class="subline">${esc(host(o.url))} · ${fmtNum(o.quantity)} visits · ${s.seconds ? s.seconds + 's/page · ' : ''}${s.rate_per_1000 ? '$' + s.rate_per_1000 + '/1k' : ''}</div>
+          </div>
+          <button class="btn sm primary" data-act="traffic-take" data-id="${o.order_id}">Take</button>
+        </div>`;
+    }).join('') : '<div class="empty">' + (AppState.token ? 'No open orders right now — try Refresh later.' : 'Add API token first.') + '</div>';
+    return `<div class="inline-field" style="margin-bottom:8px">${sel}<button class="btn sm" data-act="traffic-refresh">↻</button></div>${rows}`;
+  }
+  // taken tab
+  const rows = AppState.trafficTaken.length ? AppState.trafficTaken.map(o => {
+    const qty = Number(o.quantity) || 0;
+    const del = Number(o.delivered) || 0;
+    const pct = qty > 0 ? Math.min(100, Math.round((del / qty) * 100)) : 0;
+    return `
+      <div class="q-item" style="margin-top:12px">
+        <div class="q-top"><span class="badge info">#${o.order_id}</span><span class="q-reward">${del}/${qty} visits</span></div>
+        <div class="task-url" style="margin:8px 0 0">
+          <span class="u">${esc(host(o.url))}</span>
+          <a class="btn sm" href="${esc(o.url)}" target="_blank" rel="noopener">Open ↗</a>
+        </div>
+        <div class="tr-progress"><i style="width:${pct}%"></i></div>
+        <div class="inline-field">
+          <input type="number" min="0" inputmode="numeric" placeholder="TOTAL delivered so far" data-tr-delivered="${o.order_id}" value="${del || ''}"/>
+          <button class="btn sm primary" data-act="traffic-report" data-id="${o.order_id}">Report</button>
+        </div>
+        <div class="checkline"><input type="checkbox" data-tr-done="${o.order_id}"/> <span>finished everything — close the order (done)</span></div>
+        <div style="margin-top:10px"><button class="btn sm danger" data-act="traffic-release" data-id="${o.order_id}">Release back to pool</button></div>
+      </div>`;
+  }).join('') : '<div class="empty">Nothing taken yet — grab orders from the Open orders tab.</div>';
+  return `<div style="display:flex;justify-content:flex-end;margin-bottom:6px"><button class="linkish btn sm ghost" data-act="traffic-refresh">↻ Refresh</button></div>${rows}`;
+}
+
+async function trafficTake(id) {
+  setBusy(`[data-act="traffic-take"][data-id="${id}"]`, true);
+  try {
+    const d = await api('/traffic/take', { method: 'POST', body: { order_ids: [Number(id)] } });
+    const r = (d.results || [])[0] || {};
+    if (r.ok) { toast('Order #' + id + ' is yours — deliver & report 🚚', 'success'); AppState.trafficTab = 'taken'; saveSettings(); await loadTrafficData(true); await loadTrafficTaken(); }
+    else { toast(errText(r.error), 'error'); await loadTrafficData(true); }
+  } catch (e) { handleApiError(e); }
+  if (AppState.route === 'traffic') render();
+}
+async function trafficReport(id) {
+  const inp = $(`[data-tr-delivered="${id}"]`);
+  const doneEl = $(`[data-tr-done="${id}"]`);
+  const delivered = Number(inp && inp.value);
+  if (!delivered && delivered !== 0) return toast('Enter the total delivered count.', 'info');
+  setBusy(`[data-act="traffic-report"][data-id="${id}"]`, true);
+  try {
+    const body = { order_id: Number(id), delivered };
+    if (doneEl && doneEl.checked) body.done = true;
+    const d = await api('/traffic/report', { method: 'POST', body: { reports: [body] } });
+    const r = (d.results || [])[0] || {};
+    if (r.ok) {
+      const earned = Number(r.earned) || 0;
+      if (earned > 0) { addEarning('traffic', earned, { order_id: Number(id) }); celebrate('+' + fmtUSD(earned)); }
+      toast((r.closed ? 'Order closed ✓' : 'Progress saved ✓') + (earned ? ' · paid ' + fmtUSD(earned) : ''), 'success');
+      await loadTrafficTaken(); await loadTrafficData(true);
+    } else { toast(errText(r.error), 'error'); }
+  } catch (e) { handleApiError(e); }
+  if (AppState.route === 'traffic') render();
+}
+async function trafficRelease(id) {
+  if (!confirm('Release order #' + id + ' back to the pool? (What you already reported stays paid.)')) return;
+  try {
+    await api('/traffic/release', { method: 'POST', body: { order_ids: [Number(id)] } });
+    toast('Released.', 'info');
+    await loadTrafficTaken(); await loadTrafficData(true);
+  } catch (e) { handleApiError(e); }
+  if (AppState.route === 'traffic') render();
+}
+
+/* ============================================================
+   PAGE: history
+   ============================================================ */
+routes.history = {
+  html() {
+    const today0 = startOfToday();
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const from = startOfToday() - i * DAY;
+      const to = i === 0 ? now() : from + DAY;
+      days.push({ from, to, sum: sumRange(from, to), label: new Date(from).toLocaleDateString('en', { weekday: 'short' }).slice(0, 2) });
+    }
+    const max = Math.max(...days.map(d => d.sum), 0.0001);
+    const total = AppState.earnings.reduce((s, e) => s + (e.amount || 0), 0);
+    const shown = AppState.earnings.slice(0, 100);
+    return `
+      <section class="card">
+        <div class="card-head"><h3>Last 7 days</h3><span class="small muted">${fmtUSD(sumRange(startOfDaysAgo(6), now()))}</span></div>
+        <div class="chart">
+          ${days.map(d => `
+            <div class="barwrap" title="${fmtUSD(d.sum)}">
+              <div class="bar" style="height:${Math.max(3, Math.round((d.sum / max) * 100))}%"></div>
+              <div class="day">${d.label}</div>
+            </div>`).join('')}
+        </div>
+      </section>
+      <div class="stat-grid">
+        <div class="stat"><div class="k">Today</div><div class="v accent">${fmtUSD(sumRange(today0, now()))}</div></div>
+        <div class="stat"><div class="k">All time</div><div class="v">${fmtUSD(total)}</div></div>
+      </div>
+      <section class="card">
+        <div class="card-head"><h3>Activity</h3><button class="linkish" data-act="export-csv">⬇ CSV</button></div>
+        ${shown.length ? shown.map(historyItemHtml).join('') : '<div class="empty">Nothing yet — your completed tasks & traffic payments appear here.</div>'}
+        ${AppState.earnings.length > shown.length ? `<div class="empty small">showing latest ${shown.length} of ${AppState.earnings.length}</div>` : ''}
+      </section>`;
+  },
+};
+
+function exportCsv() {
+  const rows = [['time', 'type', 'order_id', 'account', 'platform', 'action', 'amount_usd']];
+  AppState.earnings.forEach(e => rows.push([
+    new Date(e.ts).toISOString(), e.type, e.order_id || '', e.account || '', e.platform || '', e.action || '', e.amount,
+  ]));
+  const csv = rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'pr-earn-earnings.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+/* ============================================================
+   PAGE: settings
+   ============================================================ */
+routes.settings = {
+  html() {
+    return `
+      <section class="card">
+        <div class="card-head"><h3>API connection</h3></div>
+        <form data-form="settings">
+          <label class="f">API token (prsa_…)</label>
+          <div class="inline-field">
+            <input name="token" type="password" autocomplete="off" spellcheck="false" value="${esc(AppState.token)}" placeholder="prsa_YOUR_API_KEY"/>
+            <button class="btn sm" type="button" data-act="toggle-token-vis">👁</button>
+          </div>
+          <label class="f">CORS proxy (optional — only if you see network errors)</label>
+          <input name="proxy" value="${esc(AppState.proxy)}" placeholder="https://corsproxy.io/?url=" spellcheck="false"/>
+          <p class="hint">The token is stored only in this browser and sent only to api.pr.social. Prefer a proxy you trust — it would see your token.</p>
+          <div class="checkline"><input type="checkbox" name="autonext" ${AppState.autoNext ? 'checked' : ''}/> <span>Auto-fetch the next order after a completed one</span></div>
+          <label class="f">Theme</label>
+          <select name="theme">
+            <option value="dark" ${AppState.theme === 'dark' ? 'selected' : ''}>Dark</option>
+            <option value="light" ${AppState.theme === 'light' ? 'selected' : ''}>Light</option>
+          </select>
+          <button class="btn primary block" style="margin-top:14px" type="submit">💾 Save settings</button>
+        </form>
+        <button class="btn ghost block" style="margin-top:10px" data-act="test-connection">🔌 Test connection</button>
+        <div id="test-result"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Key &amp; limits</h3></div>
+        <div class="kv"><span class="k">Get a key</span><a href="https://pr.social/support?do=new&amp;topic=api_key&amp;for=worker" target="_blank" rel="noopener">Support ticket ↗</a></div>
+        <div class="kv"><span class="k">Developer area</span><a href="https://pr.social/worker/key" target="_blank" rel="noopener">pr.social/worker/key ↗</a></div>
+        <div class="kv"><span class="k">Rate limit</span><span class="v">120 req/min</span></div>
+        <div class="kv"><span class="k">Daily requests</span><span class="v">10,000</span></div>
+        <div class="kv"><span class="k">Daily tasks</span><span class="v">1,000 (default)</span></div>
+        <div class="kv"><span class="k">Max accounts</span><span class="v">100 (default)</span></div>
+        <div class="kv"><span class="k">Assignment TTL</span><span class="v">600 s</span></div>
+        <p class="hint">Limits are per key and can be raised via Support. Need a higher cap? Ask for your key's settings to be increased.</p>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Danger zone</h3></div>
+        <div style="display:grid;gap:10px">
+          <button class="btn danger block" data-act="reset-earnings">Reset local earnings log</button>
+          <button class="btn danger block" data-act="clear-all">Clear ALL app data</button>
+        </div>
+      </section>`;
+  },
+};
+
+/* ============================================================
+   actions & forms
+   ============================================================ */
+const actions = {
+  'nav-go': (el) => go(el.dataset.route),
+  'open-sheet': () => { $('#sheet').hidden = false; },
+  'close-sheet': () => { $('#sheet').hidden = true; },
+  'sheet-go': (el) => { $('#sheet').hidden = true; go(el.dataset.route); },
+  'theme-toggle': () => {
+    AppState.theme = AppState.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = AppState.theme;
+    LS.set('theme', AppState.theme);
+  },
+  'set-mode': (el) => {
+    AppState.earnMode = el.dataset.mode; saveSettings(); render();
+  },
+  'refresh-services': async (el) => {
+    try { await ensureServices(true); toast(AppState.services.length + ' services loaded', 'success'); }
+    catch (e) { handleApiError(e); }
+    render();
+  },
+  'svc-chip': (el) => { svcChip = el.dataset.p; renderServiceList(); },
+  'use-service': (el) => {
+    AppState.activeServiceId = Number(el.dataset.id);
+    AppState.earnAccount = '__auto'; saveSettings(); go('earn');
+  },
+  'get-order': () => fetchSingleOrder(),
+  'task-done': () => completeSingleTask(),
+  'task-skip': () => releaseSingleTask('ignore'),
+  'task-broken': () => { if (confirm('Report this link as broken (dead/private)?')) releaseSingleTask('cancel'); },
+  'get-batch': () => fetchBatch(),
+  'batch-done': (el) => batchDone(Number(el.dataset.idx)),
+  'batch-skip': (el) => batchSkip(Number(el.dataset.idx)),
+  'clear-finished': () => { AppState.queue = AppState.queue.filter(q => q.status === 'working'); render(); },
+  'accounts-refresh': () => loadAccountsPage(true).then(render).catch(e => handleApiError(e)),
+  'accounts-loadmore': () => loadAccountsPage(false).catch(e => handleApiError(e)),
+  'unlink-account': async (el) => {
+    const u = el.dataset.u, p = el.dataset.p;
+    if (!confirm('Unlink @' + u + '? It stops receiving orders and can be linked by anyone again.')) return;
+    try {
+      const d = await api('/accounts/unlink', { method: 'POST', body: { platform: p, usernames: [u] } });
+      toast('Unlinked @' + u + (d.not_found && d.not_found.length ? ' (was not active)' : ''), 'success');
+      delete AppState.accByPlatform[p];
+      await loadAccountsPage(true);
+    } catch (e) { handleApiError(e); }
+    render();
+  },
+  'traffic-tab': (el) => { AppState.trafficTab = el.dataset.tab; saveSettings(); render(); },
+  'traffic-refresh': async () => {
+    try { await loadTrafficData(true); if (AppState.trafficTab === 'taken') await loadTrafficTaken(); }
+    catch (e) { AppState.trafficErr = e; }
+    if (AppState.route === 'traffic') render();
+  },
+  'traffic-take': (el) => trafficTake(el.dataset.id),
+  'traffic-report': (el) => trafficReport(el.dataset.id),
+  'traffic-release': (el) => trafficRelease(el.dataset.id),
+  'export-csv': () => exportCsv(),
+  'test-connection': async () => {
+    const box = $('#test-result');
+    box.innerHTML = '<div class="empty">Testing…</div>';
+    try {
+      const h = await api('/health');
+      let out = `✓ API up · v${esc(h.version || '?')} · redis ${h.redis === false ? 'down ⚠' : 'ok'}`;
+      if (AppState.token) {
+        try {
+          const s = await ensureServices(true);
+          out += ` · token valid ✓ · ${s.length} services`;
+          setNet('ok');
+        } catch (e) { out += `<br><span style="color:var(--danger)">✗ ${esc(errText(e.code, e.retryAfter))}</span>`; }
+      } else {
+        out += ' · <b>no token set yet</b>';
+      }
+      box.innerHTML = `<div class="banner-note" style="margin-top:10px">${out}</div>`;
+    } catch (e) {
+      box.innerHTML = `<div class="banner-note" style="margin-top:10px;border-color:rgba(248,113,113,.4)">✗ ${esc(errText(e.code, e.retryAfter))}</div>`;
+    }
+  },
+  'toggle-token-vis': () => {
+    const inp = $('form[data-form="settings"] input[name="token"]');
+    if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+  },
+  'reset-earnings': () => {
+    if (!confirm('Delete the local earnings log? (Balance on PR.SOCIAL is not affected.)')) return;
+    AppState.earnings = []; LS.set('earnings', []); toast('Earnings log cleared.', 'info'); render();
+  },
+  'clear-all': () => {
+    if (!confirm('Clear ALL app data (token, accounts cache, earnings)?')) return;
+    Object.keys(localStorage).filter(k => k.startsWith('prearn_')).forEach(k => localStorage.removeItem(k));
+    location.reload();
+  },
+  'health-refresh': () => { pingHealth().then(render); },
+};
+
+const forms = {
+  'settings': (f) => {
+    AppState.token = f.token.value.trim();
+    AppState.proxy = f.proxy.value.trim();
+    AppState.theme = f.theme.value;
+    AppState.autoNext = f.autonext.checked;
+    saveToken(); saveSettings();
+    document.documentElement.dataset.theme = AppState.theme;
+    toast('Saved ✓', 'success');
+    pingHealth();
+    render();
+  },
+  'add-accounts': async (f) => {
+    const platform = f.platform.value.trim();
+    const lines = f.usernames.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 1000);
+    const country = (f.country.value || '').trim().toUpperCase();
+    const box = $('#add-result');
+    if (!lines.length) { box.innerHTML = '<div class="banner-note" style="border-color:rgba(248,113,113,.4);margin-top:10px">Enter at least one username.</div>'; return; }
+    const usernames = lines.map(l => country ? { username: l, country } : l);
+    const btn = f.querySelector('button[type="submit"]');
+    btn.disabled = true; btn.textContent = 'Adding…';
+    try {
+      const d = await api('/accounts/add', { method: 'POST', body: { platform, usernames } });
+      const bits = [];
+      if (d.added) bits.push(`✅ added ${d.added}`);
+      if (d.reactivated) bits.push(`🔁 reactivated ${d.reactivated}`);
+      if (d.already_yours) bits.push(`already yours ${d.already_yours}`);
+      if (d.check_queued) bits.push(`🔍 checks queued ${d.check_queued}`);
+      box.innerHTML = `
+        <div class="banner-note" style="margin-top:10px">${bits.join(' · ') || 'No changes'}<br>
+          <span class="small muted">active now ${d.total_active}/${d.max_accounts} · check_mode ${d.check_mode ? 'ON' : 'off'}</span>
+        </div>
+        ${(d.taken && d.taken.length) ? `<div class="banner-note" style="border-color:rgba(248,113,113,.4);margin-top:8px">⛔ taken by another operator: ${esc(d.taken.join(', '))}</div>` : ''}
+        ${(d.invalid && d.invalid.length) ? `<div class="banner-note" style="border-color:rgba(251,191,36,.4);margin-top:8px">⚠ invalid: ${esc(d.invalid.join(', '))}</div>` : ''}
+        ${(d.limit_reached && d.limit_reached.length) ? `<div class="banner-note" style="border-color:rgba(251,191,36,.4);margin-top:8px">⚠ cap reached for: ${esc(d.limit_reached.join(', '))}</div>` : ''}
+        ${d.check_mode ? '<p class="hint">Accounts must pass the quality check before they get orders — watch the Accounts list below.</p>' : ''}`;
+      f.usernames.value = '';
+      delete AppState.accByPlatform[platform];
+      await loadAccountsPage(true);
+    } catch (e) {
+      box.innerHTML = `<div class="banner-note" style="border-color:rgba(248,113,113,.4);margin-top:10px">✗ ${esc(errText(e.code, e.retryAfter))}</div>`;
+    }
+    btn.disabled = false; btn.textContent = '➕ Add accounts';
+  },
+};
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('#sheet') && !e.target.closest('.sheet')) { $('#sheet').hidden = true; return; }
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const fn = actions[el.dataset.act];
+  if (fn) { if (el.closest('#sheet') && el.dataset.act === 'open-sheet') return; fn(el, e); }
+});
+document.addEventListener('submit', (e) => {
+  const f = e.target.closest('[data-form]');
+  if (!f) return;
+  e.preventDefault();
+  const fn = forms[f.dataset.form];
+  if (fn) fn(f);
+});
+document.addEventListener('change', (e) => {
+  const el = e.target.closest('[data-change]');
+  if (!el) return;
+  switch (el.dataset.change) {
+    case 'svc-change': {
+      AppState.activeServiceId = el.value ? Number(el.value) : null;
+      AppState.earnAccount = '__auto'; saveSettings(); render(); break;
+    }
+    case 'accounts-filter': {
+      AppState.accFilterPlatform = $('#acc-f-platform').value;
+      AppState.accFilterStatus = $('#acc-f-status').value;
+      loadAccountsPage(true).then(render).catch(x => handleApiError(x)); break;
+    }
+    case 'traffic-filter': {
+      AppState.trafficServiceFilter = el.value; saveSettings();
+      loadTrafficData(true).then(() => { if (AppState.route === 'traffic') render(); }).catch(x => handleApiError(x));
+      break;
+    }
+  }
+});
+
+/* ---------------- ticker ---------------- */
+function tick() {
+  const t = now();
+  let expired = false;
+  $$('[data-cdto]').forEach(el => {
+    const until = Number(el.dataset.cdto) || 0;
+    const s = Math.max(0, Math.ceil((until - t) / 1000));
+    el.textContent = fmtDur(s);
+    if (el.dataset.kind === 'ttl') el.classList.toggle('hot', s <= 60);
+    if (el.dataset.kind === 'cd' && s === 0) expired = true;
+  });
+  if (expired && (AppState.route === 'earn' || AppState.route === 'traffic')) render();
+}
+setInterval(tick, 1000);
+
+/* ---------------- init ---------------- */
+document.documentElement.dataset.theme = AppState.theme;
+render();
+pingHealth();
