@@ -628,7 +628,7 @@ function setBusy(sel, on) {
 }
 
 /* ============================================================
-   AUTO MODE — auto-pull loop (demo: fully hands-free,
+   AUTO MODE — auto-pull loop (pulls orders, you perform the actions,
    live: pulls orders + you perform the action + auto continues)
    ============================================================ */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -798,7 +798,7 @@ async function autoPump() {
         autoLog('account check: ' + errText(code) + ' — stopped', 'bad');
         break;
       } else if (code === 'no_token') {
-        autoLog('No API token — stopped. Add one in Settings or use demo mode.', 'bad');
+        autoLog('No API token — stopped. Add your key in Settings.', 'bad');
         break;
       } else {
         autoLog('error: ' + errText(code, e.retryAfter), 'bad');
