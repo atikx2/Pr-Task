@@ -66,6 +66,10 @@ const AppState = window.AppState = {
   serviceCd: (() => { const c = LS.get('serviceCd', {}); Object.keys(c).forEach(k => { if (c[k] < now()) delete c[k]; }); return c; })(),
   task: null,          // current single assignment
   queue: [],           // batch assignments
+  auto: { running: false, pumping: false, log: [], stats: { pulled: 0, done: 0, earned: 0 }, startedAt: 0, rest: {} },
+  confirmPrompt: null,
+  limitsCache: null,
+  igConfirm: null,
   earnings: LS.get('earnings', []),
   health: null,
   netHint: false,
@@ -325,9 +329,10 @@ function onboardingHtml() {
 }
 
 function historyItemHtml(e) {
-  const label = e.type === 'traffic'
+  const label = (e.type === 'traffic'
     ? 'Traffic delivered' + (e.order_id ? ' · #' + e.order_id : '')
-    : (e.action || 'task') + (e.platform ? ' · ' + e.platform : '') + (e.order_id ? ' · #' + e.order_id : '');
+    : (e.action || 'task') + (e.platform ? ' · ' + e.platform : '') + (e.order_id ? ' · #' + e.order_id : ''))
+    + (e.onCheck ? ' · ⏳ on check' : '');
   return `
     <div class="history-item">
       <div class="what">
@@ -348,11 +353,18 @@ routes.earn = {
     if (AppState.netHint) {
       html += `<div class="banner-note">⚠️ Seeing network errors? The API may block direct browser calls — set a <b>CORS proxy</b> in <a href="#/settings">Settings</a>.</div>`;
     }
+    if (AppState.confirmPrompt) {
+      html += `<div class="banner-note" style="border-color:rgba(251,191,36,.45)">📸 <b>Instagram confirmation:</b> like our post before
+        <span class="ttl" data-cdto="${new Date(AppState.confirmPrompt.until).getTime() || now()}">${AppState.confirmPrompt.until ? fmtDur((new Date(AppState.confirmPrompt.until).getTime() - now()) / 1000) : '—'}</span>
+        — <a href="${esc(AppState.confirmPrompt.postUrl || 'https://example.com')}" target="_blank" rel="noopener">Open confirm post ↗</a>
+        <span style="display:flex;gap:8px;margin-top:8px"><button class="btn sm ghost" data-act="confirm-dismiss">Dismiss</button></span></div>`;
+    }
     html += `
       <div class="seg">
         <button class="${AppState.earnMode === 'single' ? 'active' : ''}" data-act="set-mode" data-mode="single">Single</button>
         <button class="${AppState.earnMode === 'batch' ? 'active' : ''}" data-act="set-mode" data-mode="batch">Batch (fleet)</button>
       </div>
+      ${autoCardHtml()}
       <section class="card">
         <div class="card-head"><h3>1 · Pick a service</h3><button class="linkish" data-act="refresh-services">↻ Refresh</button></div>
         ${serviceSelectHtml('earn-service')}
@@ -530,9 +542,15 @@ async function completeSingleTask() {
   try {
     const d = await api('/check', { params: { order_id: t.order_id, account_identity: t.account } });
     const reward = (d && d.reward !== undefined) ? d.reward : t.reward;
-    addEarning('task', reward, { order_id: t.order_id, account: t.account, service_id: t.service_id, platform: t.platform, action: t.action });
-    celebrate('+' + fmtUSD(reward));
-    toast('Paid ' + fmtUSD(reward) + ' instantly ✓', 'success');
+    const onCheck = d && d.status === 'on_check';
+    addEarning('task', reward, { order_id: t.order_id, account: t.account, service_id: t.service_id, platform: t.platform, action: t.action, onCheck });
+    if (onCheck) {
+      celebrate('⏳ on check');
+      toast('Instagram action reported — paid once our check sees it (likes: minutes, follows: hours).', 'info');
+    } else {
+      celebrate('+' + fmtUSD(reward));
+      toast('Paid ' + fmtUSD(reward) + ' instantly ✓', 'success');
+    }
     AppState.task = null;
     if (AppState.autoNext) {
       render();
@@ -590,8 +608,10 @@ async function batchDone(idx) {
     const res = (d.results || [])[0] || {};
     if (res.ok) {
       const reward = res.reward !== undefined ? res.reward : it.reward;
-      addEarning('task', reward, { order_id: it.order_id, account: it.account, service_id: it.service_id, action: 'batch' });
-      celebrate('+' + fmtUSD(reward));
+      const onCheck = res.status === 'on_check';
+      addEarning('task', reward, { order_id: it.order_id, account: it.account, service_id: it.service_id, action: 'batch', onCheck });
+      if (onCheck) { celebrate('⏳ on check'); toast('Instagram action on check — paid once seen ⏳', 'info'); }
+      else { celebrate('+' + fmtUSD(reward)); }
       it.status = 'done';
     } else {
       toast(errText(res.error), 'error');
@@ -613,6 +633,259 @@ function setBusy(sel, on) {
   if (!el) return;
   if (on) { el.dataset.label = el.textContent; el.textContent = 'Working…'; el.classList.add('busy'); el.disabled = true; }
   else { el.classList.remove('busy'); el.disabled = false; if (el.dataset.label) el.textContent = el.dataset.label; }
+}
+
+/* ============================================================
+   AUTO MODE — auto-pull loop (demo: fully hands-free,
+   live: pulls orders + you perform the action + auto continues)
+   ============================================================ */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function autoCardHtml() {
+  const A = AppState.auto;
+  const stats = A.running || A.stats.pulled
+    ? `<span>⏱ ${fmtDur((now() - (A.startedAt || now())) / 1000)}</span><span>⬇ ${A.stats.pulled}</span><span>✓ ${A.stats.done}</span><span class="earned">+${fmtUSD(A.stats.earned)}</span>`
+    : '<span>idle</span>';
+  return `
+    <section class="card">
+      <div class="card-head"><h3>🤖 Auto console</h3><span class="auto-stats" id="auto-stats">${stats}</span></div>
+      <button class="btn ${A.running ? 'danger' : 'primary'} block" data-act="auto-toggle">${A.running ? '⏹ Stop auto run' : '▶ Start auto run'}</button>
+      <div id="auto-log" class="auto-log">${A.log.length ? A.log.map((l) => `<div class="log-line ${l.cls}"><span>${new Date(l.t).toLocaleTimeString('en-GB')}</span>${esc(l.msg)}</div>`).join('') : '<div class="log-line">Ready. Pick a service, then press Start — orders pull automatically, pace limits & cooldowns respected, Instagram confirm flow handled.</div>'}</div>
+      <p class="hint">${AppState.demo ? 'Demo: fully hands-free — the bot “does” each action and reports, income flows in. ' : 'Live: orders pull automatically — perform the action on the task card, tap Done, the run continues. '}Stops after 3 empty cooldowns or on error.</p>
+    </section>`;
+}
+function autoLog(msg, cls) {
+  const A = AppState.auto;
+  A.log.unshift({ t: now(), msg, cls: cls || '' });
+  if (A.log.length > 60) A.log.length = 60;
+  const box = $('#auto-log');
+  if (box) box.innerHTML = A.log.map((l) => `<div class="log-line ${l.cls}"><span>${new Date(l.t).toLocaleTimeString('en-GB')}</span>${esc(l.msg)}</div>`).join('');
+}
+function autoStatsRender() {
+  const el = $('#auto-stats');
+  if (!el || !AppState.auto.running) return;
+  const A = AppState.auto;
+  el.innerHTML = `<span>⏱ ${fmtDur((now() - A.startedAt) / 1000)}</span><span>⬇ ${A.stats.pulled}</span><span>✓ ${A.stats.done}</span><span class="earned">+${fmtUSD(A.stats.earned)}</span>`;
+}
+function restAccount(u, sec) {
+  const A = AppState.auto;
+  A.rest = A.rest || {};
+  A.rest[u] = now() + (Number(sec) || 600) * 1000;
+}
+async function ensureLimits(force) {
+  if (!force && AppState.limitsCache && now() - AppState.limitsCache.at < 60e3) return AppState.limitsCache.data;
+  const d = await api('/accounts/limits');
+  AppState.limitsCache = { at: now(), data: d };
+  return d;
+}
+async function pickAutoAccount(s) {
+  const list = eligibleAccounts(await ensureAccountsFor(s.platform));
+  if (!list.length) return null;
+  const A = AppState.auto;
+  const usable = list.filter((a) => !((A.rest || {})[a.username] > now()));
+  if (!usable.length) return null;
+  if (s.platform === 'instagram' && (s.action === 'like' || s.action === 'follow')) {
+    try {
+      const lim = await ensureLimits();
+      const byName = {};
+      (lim.accounts || []).forEach((a) => { byName[a.username] = a; });
+      const act = s.action;
+      const cand = usable.filter((a) => {
+        const L = byName[a.username];
+        if (!L) return true;
+        const x = L[act];
+        return x && x.wait === 0 && !x.limit && !L.rest_until;
+      });
+      if (cand.length) return cand[0].username;
+      return null;
+    } catch (e) { /* limits endpoint unavailable — fall through */ }
+  }
+  return usable[0].username;
+}
+async function handleAutoConfirm(s, e) {
+  const conf = (e.data && e.data.confirm) || {};
+  autoLog('📸 Instagram confirm needed · state ' + (conf.state || 'none') + ' · how ' + (conf.how || '?'), 'warn');
+  try {
+    if (conf.how === 'post' && conf.post_url) {
+      AppState.confirmPrompt = { postUrl: conf.post_url, until: conf.until };
+      autoLog('🔗 like our confirm post before ' + (conf.until || 'the deadline'), 'warn');
+      render();
+      return;
+    }
+    const c = await api('/accounts/confirm', { params: { post: '1' } });
+    const acc = (c.accounts || []).find((x) => x.how === 'post') || (c.accounts || [])[0];
+    if (acc && acc.how === 'post') {
+      AppState.confirmPrompt = { postUrl: acc.post_url, until: acc.until };
+      autoLog('🔗 confirm post given — like it before ' + (acc.until || 'the deadline'), 'warn');
+      render();
+    } else if (acc && acc.how === 'like_task') {
+      autoLog('confirm via a like task — pulling a like for @' + acc.username + ' next', 'info');
+      AppState.earnAccount = acc.username;
+    } else {
+      autoLog('confirm: ' + errText('confirm_unavailable'), 'warn');
+    }
+  } catch (err) {
+    autoLog('confirm: ' + errText(err.code, err.retryAfter), 'bad');
+  }
+}
+async function autoToggle() {
+  const A = AppState.auto;
+  if (A.running) {
+    A.running = false;
+    autoLog('⏹ Stopped by user', 'warn');
+    render();
+    return;
+  }
+  if (!AppState.activeServiceId) return toast('Pick a service first — the auto run works one service at a time.', 'info');
+  A.running = true;
+  A.pumping = false;
+  A.startedAt = now();
+  A.stats = { pulled: 0, done: 0, earned: 0 };
+  A.rest = {};
+  autoLog('▶ Auto run started · service #' + AppState.activeServiceId + (AppState.demo ? ' · 🎬 demo (hands-free)' : ' · live (you do the actions)'), 'ok');
+  render();
+  autoPump();
+}
+async function autoPump() {
+  const A = AppState.auto;
+  if (A.pumping) return;
+  A.pumping = true;
+  let emptyStreak = 0;
+  let acc = null;
+  while (A.running) {
+    const s = serviceById(AppState.activeServiceId);
+    if (!s) { autoLog('No service selected — stopped', 'bad'); break; }
+    try {
+      acc = await pickAutoAccount(s);
+      if (!acc) {
+        autoLog('All accounts resting / over pace — waiting 15s', 'warn');
+        await sleep(15000);
+        continue;
+      }
+      if (AppState.demo) {
+        /* hands-free: pull → simulate the action → confirm → paid */
+        const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
+        const r = d.response;
+        A.stats.pulled++;
+        autoLog(`#${r.id} ${s.action} @${acc} · ${fmtUSD(r.reward)} — doing it…`, 'ok');
+        await sleep(Math.max(2500, (s.delay || 10) * 500));
+        const c = await api('/check', { params: { order_id: r.id, account_identity: acc } });
+        const onCheck = c.status === 'on_check';
+        addEarning('task', c.reward, { order_id: r.id, account: acc, service_id: s.service_id, platform: s.platform, action: s.action, onCheck });
+        A.stats.done++;
+        A.stats.earned += Number(c.reward) || 0;
+        autoLog((onCheck ? '⏳ on check · ' : '✓ paid ') + fmtUSD(c.reward) + ' · @' + acc, onCheck ? 'warn' : 'ok');
+        emptyStreak = 0;
+        await sleep(1200);
+      } else {
+        /* live: pull and hand to the user; wait until the task is resolved */
+        const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
+        const r = d.response;
+        AppState.task = {
+          order_id: r.id, url: r.url, account: acc, reward: r.reward || s.reward,
+          service_id: s.service_id, platform: r.platform || s.platform, action: r.action || s.action,
+          issuedAt: now(), auto: true,
+        };
+        A.stats.pulled++;
+        autoLog(`#${r.id} assigned to @${acc} — do the action, then tap ✓ Done`, 'ok');
+        render();
+        let waited = 0;
+        while (A.running && AppState.task && AppState.task.order_id === r.id && waited < 590e3) {
+          await sleep(800);
+          waited += 800;
+        }
+        if (AppState.task && AppState.task.order_id === r.id) {
+          autoLog('⌛ TTL expired on #' + r.id + ' — releasing', 'warn');
+          try { await api('/ignore', { params: { order_id: r.id, account_identity: acc } }); } catch (e) {}
+          AppState.task = null;
+        }
+        if (!A.running) break;
+        emptyStreak = 0;
+        await sleep(1500);
+      }
+    } catch (e) {
+      const code = e && e.code;
+      if (code === 'empty' || code === 'flood') {
+        const w = Math.min((e.retryAfter || 60) * 1000, 90e3);
+        autoLog((code === 'empty' ? 'no orders — cooldown ' : 'rate limited — ') + fmtDur(w / 1000), 'warn');
+        emptyStreak++;
+        if (emptyStreak >= 3) { autoLog('3 cooldowns in a row — auto stop', 'bad'); break; }
+        await sleep(w);
+      } else if (code === 'account_not_confirmed') {
+        await handleAutoConfirm(s, e);
+        restAccount(acc, 300); /* rotate to the next account; this one confirms meanwhile */
+        await sleep(2000);
+      } else if (code === 'account_limit' || code === 'account_paused') {
+        autoLog('@' + (acc || '?') + ' over pace / resting ' + ((e.retryAfter || 600) / 60 | 0) + 'min', 'warn');
+        restAccount(acc, e.retryAfter || 600);
+        await sleep(1500);
+      } else if (code === 'account_check_pending' || code === 'account_check_failed') {
+        autoLog('account check: ' + errText(code) + ' — stopped', 'bad');
+        break;
+      } else if (code === 'no_token') {
+        autoLog('No API token — stopped. Add one in Settings or use demo mode.', 'bad');
+        break;
+      } else {
+        autoLog('error: ' + errText(code, e.retryAfter), 'bad');
+        await sleep(4000);
+      }
+    }
+  }
+  A.running = false;
+  A.pumping = false;
+  autoLog('■ Auto run ended · ' + A.stats.done + ' done · ' + fmtUSD(A.stats.earned) + ' earned', 'info');
+  if (AppState.route === 'earn') render();
+}
+
+/* ============================================================
+   PAGE: limits (Instagram pace)
+   ============================================================ */
+routes.limits = {
+  html() {
+    return `
+      <section class="card">
+        <div class="card-head"><h3>Instagram pace limits</h3><button class="linkish" data-act="limits-refresh">↻ Refresh</button></div>
+        <div id="limits-body"><div class="empty">Loading…</div></div>
+      </section>
+      <p class="hint">Each Instagram account has an hourly & daily pace for likes and follows (half during the first week). The auto run plans by these — accounts over pace get <code>account_limit</code>/<code>account_paused</code> and rest.</p>`;
+  },
+  async after() {
+    try { await loadLimits(); } catch (e) { handleApiError(e); }
+  },
+};
+
+async function loadLimits() {
+  const d = await api('/accounts/limits');
+  AppState.limitsCache = { at: now(), data: d };
+  renderLimits(d);
+}
+function limBar(label, x) {
+  if (!x) return '';
+  const pct = x.cap ? Math.min(100, Math.round((x.used / x.cap) * 100)) : 0;
+  return `<div class="lim-cap"><b>${label}</b><div class="tr-progress"><i style="width:${pct}%"></i></div><span>${x.used}/${x.cap} · ${pct}%</span></div>`;
+}
+function renderLimits(d) {
+  const box = $('#limits-body');
+  if (!box) return;
+  const list = (d && d.accounts) || [];
+  if (!d || d.limited === false || !list.length) {
+    box.innerHTML = '<div class="empty">No pace limits right now — accounts can work freely.</div>';
+    return;
+  }
+  box.innerHTML = list.map((a) => {
+    const rest = a.rest_until ? `<span class="badge warn">resting until ${esc(String(a.rest_until))}</span>` : '';
+    return `
+      <div class="lim-row">
+        <div class="row-line" style="border:none;padding:0">
+          <div class="username">@${esc(a.username)} ${a.warmup ? '<span class="badge info">warmup</span>' : ''} ${rest}</div>
+          <span class="badge ok">wait ${a.like && a.like.wait ? a.like.wait + 's' : '0s'}</span>
+        </div>
+        ${limBar('like / hour', a.like && a.like.hour)}
+        ${limBar('like / day', a.like && a.like.day)}
+        ${limBar('follow / hour', a.follow && a.follow.hour)}
+        ${limBar('follow / day', a.follow && a.follow.day)}
+      </div>`;
+  }).join('') || '<div class="empty">No Instagram accounts linked.</div>';
 }
 
 /* ============================================================
@@ -711,9 +984,34 @@ routes.accounts = {
     return html;
   },
   async after() {
-    if (AppState.token || AppState.demo) loadAccountsPage(true).catch(e => handleApiError(e));
+    if (AppState.token || AppState.demo) loadAccountsPage(true).catch(e => handleApiError(e)).then(() => refreshIgConfirm());
   },
 };
+
+/* Instagram confirm states (none / waiting / checking / failed / confirmed) */
+async function refreshIgConfirm(force) {
+  if (!AppState.token && !AppState.demo) return;
+  if (!force && AppState.igConfirm && now() - AppState.igConfirm.at < 45e3) return;
+  const hasIg = AppState.accounts.some(a => a.platform === 'instagram');
+  if (!hasIg) return;
+  try {
+    const d = await api('/accounts/confirm');
+    const byName = {};
+    (d.accounts || []).forEach(a => { byName[a.username] = a; });
+    AppState.igConfirm = { at: now(), byName };
+    renderAccountList();
+  } catch (e) { /* confirm endpoint may be off — ignore */ }
+}
+function igConfirmBadge(u) {
+  const c = AppState.igConfirm && AppState.igConfirm.byName[u];
+  if (!c) return '';
+  const map = { none: ['warn', 'unconfirmed'], waiting: ['warn', 'waiting'], checking: ['info', 'checking'], failed: ['bad', 'confirm failed'], confirmed: ['ok', 'confirmed'] };
+  const [cls, label] = map[c.state] || ['info', c.state];
+  let extra = '';
+  if (c.state === 'waiting' && c.post_url) extra = ` <a class="btn sm primary" style="margin-left:6px" href="${esc(c.post_url)}" target="_blank" rel="noopener">Like confirm post ↗</a>`;
+  if (c.state === 'failed') extra = ' <span class="small muted">take a like task to retry</span>';
+  return `<span class="badge ${cls}" title="Instagram confirmation">📸 ${label}</span>${extra}`;
+}
 
 async function loadAccountsPage(reset) {
   if (!AppState.token && !AppState.demo) return;
@@ -743,6 +1041,7 @@ function renderAccountList() {
           <div class="subline">${esc(a.platform)} · ${fmtNum(a.followers)} followers · ${fmtNum(a.posts)} posts · ${a.tasks_completed || 0} tasks · last ${timeAgo(a.last_task_at ? new Date(String(a.last_task_at).replace(' ', 'T')).getTime() : 0)}</div>
           <div class="pill-row">
             <span class="badge ${a.check_status === 'passed' ? 'ok' : a.check_status === 'failed' ? 'bad' : a.check_status === 'pending' ? 'warn' : 'info'}">${esc(a.check_status)}</span>
+            ${a.platform === 'instagram' ? igConfirmBadge(a.username) : ''}
             ${a.status !== 'active' ? `<span class="badge bad">${esc(a.status)}</span>` : ''}
             ${a.check_reason ? `<span class="badge bad">${esc(String(a.check_reason).split(':')[0])}</span>` : ''}
           </div>
@@ -949,10 +1248,10 @@ routes.settings = {
         <div class="card-head"><h3>Key &amp; limits</h3></div>
         <div class="kv"><span class="k">Get a key</span><a href="https://pr.social/support?do=new&amp;topic=api_key&amp;for=worker" target="_blank" rel="noopener">Support ticket ↗</a></div>
         <div class="kv"><span class="k">Developer area</span><a href="https://pr.social/worker/key" target="_blank" rel="noopener">pr.social/worker/key ↗</a></div>
-        <div class="kv"><span class="k">Rate limit</span><span class="v">120 req/min</span></div>
-        <div class="kv"><span class="k">Daily requests</span><span class="v">10,000</span></div>
-        <div class="kv"><span class="k">Daily tasks</span><span class="v">1,000 (default)</span></div>
-        <div class="kv"><span class="k">Max accounts</span><span class="v">100 (default)</span></div>
+        <div class="kv"><span class="k">Rate limit</span><span class="v">60 req/min</span></div>
+        <div class="kv"><span class="k">Daily requests</span><span class="v">50,000</span></div>
+        <div class="kv"><span class="k">Daily tasks</span><span class="v">25,000</span></div>
+        <div class="kv"><span class="k">Max accounts</span><span class="v">500</span></div>
         <div class="kv"><span class="k">Assignment TTL</span><span class="v">600 s</span></div>
         <p class="hint">Limits are per key and can be raised via Support. Need a higher cap? Ask for your key's settings to be increased.</p>
       </section>
@@ -971,6 +1270,9 @@ routes.settings = {
    ============================================================ */
 const actions = {
   'nav-go': (el) => go(el.dataset.route),
+  'auto-toggle': () => autoToggle(),
+  'confirm-dismiss': () => { AppState.confirmPrompt = null; render(); },
+  'limits-refresh': () => { loadLimits().catch(e => handleApiError(e)); },
   'demo-on': () => { AppState.demo = true; LS.set('demo', true); toast('🎬 Demo Mode on — explore the full flow with simulated data', 'success'); go('dashboard'); render(); },
   'demo-exit': () => { AppState.demo = false; LS.set('demo', false); toast('Demo Mode off — add your API token in Settings to go live.', 'info'); render(); },
   'open-sheet': () => { $('#sheet').hidden = false; },
@@ -1160,6 +1462,7 @@ function tick() {
     if (el.dataset.kind === 'cd' && s === 0) expired = true;
   });
   if (expired && (AppState.route === 'earn' || AppState.route === 'traffic')) render();
+  autoStatsRender();
 }
 setInterval(tick, 1000);
 

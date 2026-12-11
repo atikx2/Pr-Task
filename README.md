@@ -23,6 +23,10 @@ Worker-API rules are built in: **600 s assignment TTL** countdown, `retry_after`
 
 🎬 **Demo Mode** — before your API key arrives, the whole app runs on a built-in simulator (mock services, accounts, orders, traffic & earnings) so every tab is fully explorable. Toggle it in Settings, or tap "Try demo mode" on the welcome card. Saving a token automatically switches you to the live API.
 
+🤖 **Auto Mode (Auto Console)** — one tap in the Earn tab starts an auto-run: orders are pulled automatically for your eligible accounts, pace limits (`/accounts/limits`), `retry_after` cooldowns and the Instagram confirmation flow (`/accounts/confirm`) are respected, and every completion is reported & logged live. In Demo Mode the run is fully hands-free; on the live API it pulls and hands each order to you to perform, then continues automatically after Done.
+
+📸 **Instagram support per the updated API** — account confirmation states (none / waiting / checking / failed / confirmed) with a confirm-post assistant, `on_check` payout status on likes & follows, pace-limit dashboard (hour/day caps with progress bars), and the new error codes (`account_limit`, `account_paused`, `account_not_confirmed`, `platform_not_allowed`, …).
+
 ## 🚀 Getting started
 
 1. **Get an API key** — sign in on [PR.SOCIAL](https://pr.social) and [ask Support](https://pr.social/support?do=new&topic=api_key&for=worker) (ticket topic *API key*). Keys start with `prsa_`.
