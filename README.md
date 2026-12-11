@@ -25,10 +25,24 @@ Worker-API rules are built in: **600 s assignment TTL** countdown, `retry_after`
 
 📸 **Instagram support per the updated API** — account confirmation states (none / waiting / checking / failed / confirmed) with a confirm-post assistant, `on_check` payout status on likes & follows, pace-limit dashboard (hour/day caps with progress bars), and the new error codes (`account_limit`, `account_paused`, `account_not_confirmed`, `platform_not_allowed`, …).
 
+## ☁️ Deploy on Cloudflare (recommended)
+
+Cloudflare runs the site **and** a tiny Worker (`worker.js`) that proxies API calls to `api.pr.social` server-to-server. The browser talks to its own origin — **no CORS blocks, no third-party proxy, your token goes only through your own worker**. Config lives in `wrangler.jsonc` (static assets = repo root, worker entry = `worker.js`, `.assetsignore` keeps repo internals out of the public bundle).
+
+**New Cloudflare dashboard (Workers):**
+1. Push this repo to GitHub (already done) → open **dash.cloudflare.com** → **Workers & Pages → Create application → From Git repository**
+2. Select `atikx2/Pr-Task`, project name of your choice (e.g. `pr-task`)
+3. Leave the default **Deploy command** (`npx wrangler deploy`) — `wrangler.jsonc` wires everything
+4. Deploy → your site is live at `https://<project>.<subdomain>.workers.dev`. Every push auto-deploys.
+
+**Classic Pages flow (if your dashboard still shows Pages):** Workers & Pages → **Pages** → Connect to Git → build command *(empty)*, output directory `/` → the `functions/api/v1/[[path]].js` proxy deploys the same way.
+
+The app works on any static host too (GitHub Pages included): there it calls the API directly, with an optional manual CORS proxy in Settings as fallback. **Test connection** in Settings reports which mode is active (`☁️ same-origin proxy` vs `🌐 direct`).
+
 ## 🚀 Getting started
 
 1. **Get an API key** — sign in on [PR.SOCIAL](https://pr.social) and [ask Support](https://pr.social/support?do=new&topic=api_key&for=worker) (ticket topic *API key*). Keys start with `prsa_`.
-2. Deploy on Cloudflare Pages (see above) and open the site → **Settings** → paste your token → **Test connection**.
+2. Deploy on Cloudflare (see above) and open the site → **Settings** → paste your token → **Test connection**.
 3. **Accounts** tab → add your accounts (they must pass the quality check if `check_mode` is on).
 4. **Earn** tab → pick a service → **▶ Start auto run** → orders pull automatically → do the action with the assigned account → tap **✓ Done** → paid instantly 💸
 

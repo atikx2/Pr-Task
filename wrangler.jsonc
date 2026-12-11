@@ -1,0 +1,17 @@
+{
+  // PR Earn — Cloudflare Worker (static site + same-origin API proxy)
+  // Deployed by the Cloudflare dashboard with: npx wrangler deploy
+  // Static files (index.html, js/, styles.css, ...) are served directly
+  // from the "assets" directory; requests that match no file (i.e.
+  // /api/v1/*) run worker.js, which proxies to api.pr.social —
+  // server-to-server, so the browser's CORS policy never applies.
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "pr-task",
+  "main": "worker.js",
+  "compatibility_date": "2025-11-01",
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "not_found_handling": "none"
+  }
+}
