@@ -50,6 +50,12 @@ const ERR_TEXT = {
   order_ids_required: 'order_ids required.',
   too_many_orders: 'More than 100 orders in one take call.',
   limit_reached: 'Active-accounts cap reached.',
+  account_limit: 'Instagram account is over its pace (hour/day cap) — wait and retry.',
+  account_paused: 'Instagram account is resting — wait retry_after seconds.',
+  account_not_confirmed: 'Instagram account needs confirmation — its first like task (or a confirm post) confirms it.',
+  confirm_unavailable: 'No confirm post available right now — take a like task instead.',
+  platform_not_allowed: 'This network is not opened for your key — ask Support to enable it.',
+  service_not_for_software: 'This action (comments, shares, …) cannot be done by software — only likes/follows/views.',
 };
 
 function errText(code, ra) {
@@ -174,7 +180,25 @@ const DEMO_ROSTER = {
   youtube: ['demo.yt.cookbd', 'demo.yt.techguru'],
   twitter: ['demo.tw.rahim', 'demo.tw.bdbuzz'],
 };
-const demo = { seq: 731900, auto: 0, taken: new Map(), traffic: null, trafficTaken: new Map(), trafficDone: new Set(), unlinked: new Set() };
+const demo = { seq: 731900, auto: 0, taken: new Map(), traffic: null, trafficTaken: new Map(), trafficDone: new Set(), unlinked: new Set(), ig: { confirm: {} } };
+/* Instagram confirm simulation: two accounts start unconfirmed (the exam flow) */
+const IG_UNCONFIRMED = ['demo.rahim.ig', 'demo.nusrat.hd'];
+function ensureIg(name) {
+  if (!demo.ig.confirm[name]) {
+    demo.ig.confirm[name] = {
+      state: IG_UNCONFIRMED.indexOf(name) !== -1 ? 'none' : 'confirmed',
+      since: Date.now(),
+    };
+  }
+  return demo.ig.confirm[name];
+}
+function advIg(name) {
+  const st = ensureIg(name);
+  const t = Date.now();
+  if (st.state === 'waiting' && t - st.since > 12e3) { st.state = 'checking'; st.since = t; }
+  else if (st.state === 'checking' && t - st.since > 12e3) { st.state = 'confirmed'; st.confirmedAt = new Date(t); }
+  return st;
+}
 
 function demoDelay() { return new Promise((r) => setTimeout(r, 160 + Math.random() * 240)); }
 function demoCount(account) {
@@ -242,15 +266,31 @@ async function mockApi(path, opts) {
       if (!roster.length) throw new ApiError('account_not_linked');
       let account = params.account_identity ? demoNorm(params.account_identity) : roster[demo.auto++ % roster.length].username;
       if (!roster.some((a) => a.username === account)) account = roster[0].username;
+      if (svc.platform === 'instagram') {
+        const st = advIg(account);
+        const isLike = svc.action === 'like';
+        if (st.state !== 'confirmed' && !isLike) {
+          throw new ApiError('account_not_confirmed', { confirm: { state: st.state, how: (st.state === 'none' || st.state === 'failed') ? 'like_task' : 'post', retry_after: st.state === 'checking' ? 60 : undefined, post_url: st.postUrl, until: st.until } });
+        }
+      }
       const id = ++demo.seq;
       const url = 'https://example.com/' + svc.platform + '/' + svc.action + '/' + id;
       demo.taken.set(id, { order_id: id, account, url, service_id: svc.service_id, platform: svc.platform, action: svc.action, reward: svc.reward, done: false });
+      if (svc.platform === 'instagram' && svc.action === 'like') {
+        const st = ensureIg(account);
+        if (st.state === 'none') st.exam = id; /* first like = the exam */
+      }
       return M({ response: { id, url, service_id: svc.service_id, platform: svc.platform, action: svc.action, reward: svc.reward, retry_after: svc.delay } });
     }
     case '/check': {
       const t = demo.taken.get(Number(params.order_id));
       if (!t || t.account !== demoNorm(params.account_identity)) throw new ApiError('order_not_taken');
       t.done = true;
+      if (t.platform === 'instagram') {
+        const st = ensureIg(t.account);
+        if (st.exam === Number(params.order_id)) { st.state = 'checking'; st.since = Date.now(); }
+        return M({ ok: true, reward: t.reward, status: 'on_check' });
+      }
       return M({ ok: true, reward: t.reward });
     }
     case '/ignore':
@@ -279,9 +319,46 @@ async function mockApi(path, opts) {
       (body.reports || []).forEach((r) => {
         const t = demo.taken.get(Number(r.order_id));
         if (!t || t.account !== demoNorm(r.account)) results.push({ order_id: r.order_id, account: r.account, error: 'order_not_taken' });
-        else { t.done = true; settled++; results.push({ order_id: r.order_id, account: r.account, ok: true, reward: t.reward }); }
+        else {
+          t.done = true; settled++;
+          const item = { order_id: r.order_id, account: r.account, ok: true, reward: t.reward };
+          if (t.platform === 'instagram') {
+            const st = ensureIg(t.account);
+            if (st.exam === Number(r.order_id)) { st.state = 'checking'; st.since = Date.now(); }
+            item.status = 'on_check';
+          }
+          results.push(item);
+        }
       });
       return M({ ok: true, settled, results });
+    }
+    case '/accounts/confirm': {
+      const ig = demoAccountsList('instagram');
+      let names = params.usernames ? String(params.usernames).split(',').map(demoNorm) : ig.map((a) => a.username);
+      const accounts = names.map((u) => {
+        const st = ensureIg(u);
+        if (params.post === '1' && (st.state === 'none' || st.state === 'failed' || (st.state === 'waiting' && params.fresh === '1'))) {
+          st.state = 'waiting'; st.since = Date.now();
+          st.postUrl = 'https://example.com/instagram/confirm-post/' + (++demo.seq);
+          st.until = new Date(Date.now() + 15 * 60e3);
+        } else advIg(u);
+        return { username: u, state: st.state, how: (st.state === 'none' || st.state === 'failed') ? 'like_task' : st.state === 'waiting' ? 'post' : undefined, retry_after: st.state === 'checking' ? 60 : undefined, post_url: st.state === 'waiting' ? st.postUrl : undefined, until: st.state === 'waiting' ? st.until : undefined, confirmed_at: st.state === 'confirmed' ? st.confirmedAt : undefined };
+      });
+      return M({ ok: true, required: true, accounts, not_linked: [] });
+    }
+    case '/accounts/limits': {
+      const ig = demoAccountsList('instagram');
+      let names = params.usernames ? String(params.usernames).split(',').map(demoNorm) : ig.map((a) => a.username);
+      const accounts = names.map((u) => {
+        const done = demoCount(u);
+        return {
+          username: u,
+          like: { hour: { used: Math.min(done, 8), cap: 30 }, day: { used: Math.min(done * 2, 40), cap: 120 }, wait: 0, limit: null },
+          follow: { hour: { used: Math.min(Math.floor(done / 2), 4), cap: 15 }, day: { used: Math.min(done, 20), cap: 60 }, wait: 0, limit: null },
+          warmup: false,
+        };
+      });
+      return M({ ok: true, limited: true, accounts, not_linked: [], more: false });
     }
     case '/traffic/services': return M({ ok: true, services: DEMO_TRAFFIC_SERVICES });
     case '/traffic/orders': {
