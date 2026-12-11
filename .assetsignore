@@ -1,0 +1,9 @@
+.git
+.github
+functions
+node_modules
+tests
+wrangler.jsonc
+worker.js
+.assetsignore
+*.md
