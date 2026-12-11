@@ -50,7 +50,6 @@ function host(url) { try { return new URL(url).hostname.replace(/^www\./, ''); }
 const AppState = window.AppState = {
   token: LS.get('token', ''),
   proxy: LS.get('proxy', ''),
-  demo: LS.get('demo', null),
   theme: LS.get('theme', 'dark'),
   autoNext: LS.get('autoNext', false),
   earnMode: LS.get('earnMode', 'single'),
@@ -78,10 +77,7 @@ const AppState = window.AppState = {
 window.PR_STATE_SAVED_KEYS = { saveCd: true };
 
 function saveToken() { LS.set('token', AppState.token); }
-/* Demo mode defaults to ON while there is no API token, so the whole
-   app is explorable before the key arrives. */
-if (AppState.demo === null) AppState.demo = !AppState.token;
-LS.set('demo', AppState.demo);
+LS.del('demo'); /* stale flag from older versions — demo mode removed */
 function saveSettings() {
   LS.set('proxy', AppState.proxy); LS.set('theme', AppState.theme);
   LS.set('autoNext', AppState.autoNext); LS.set('earnMode', AppState.earnMode);
@@ -201,14 +197,6 @@ async function pingHealth() {
   } catch (e) { setNet('bad'); }
 }
 
-function demoBannerHtml() {
-  return `<div class="banner-note" style="border-color:rgba(129,140,248,.5);background:rgba(99,102,241,.12)">
-    🎬 <b>Demo Mode</b> — everything below is simulated (no real API calls, no real money).
-    Add your API token in <a href="#/settings">Settings</a> to go live.
-    <span style="display:flex;gap:8px;margin-top:10px"><button class="btn sm" data-act="demo-exit">Exit demo</button><a class="btn sm ghost" href="#/settings">Settings</a></span>
-  </div>`;
-}
-
 /* ---------------- router ---------------- */
 function go(route) { location.hash = '#/' + route; }
 window.addEventListener('hashchange', () => {
@@ -222,7 +210,7 @@ function render() {
   const y = window.scrollY || 0;
   try {
     const r = routes[AppState.route] || routes.dashboard;
-    $('#view').innerHTML = (AppState.demo ? demoBannerHtml() : '') + r.html();
+    $('#view').innerHTML = r.html();
     const p = r.after && r.after();
     if (p && typeof p.catch === 'function') p.catch((err) => console.warn('after() error:', err));
   } catch (err) {
@@ -297,7 +285,7 @@ routes.dashboard = {
   },
   async after() {
     const jobs = [];
-    if (AppState.token || AppState.demo) {
+    if (AppState.token) {
       jobs.push(ensureServices().catch(e => { AppState.servicesErr = e; }));
       jobs.push(ensureAccountsQuick().catch(() => {}));
     } else if (!AppState.health || now() - AppState.health.at > 60e3) {
@@ -322,7 +310,6 @@ function onboardingHtml() {
       <p class="hint">বাংলা: PR.SOCIAL এ লগইন করে Support-এ API key চান → Settings-এ বসান → Accounts ট্যাবে নিজের অ্যাকাউন্ট যোগ করেন → Earn ট্যাবে টাস্ক কমপ্লিট করে ইনকাম করেন।</p>
       <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
         <button class="btn primary" data-act="nav-go" data-route="settings">Open Settings</button>
-        <button class="btn success" data-act="demo-on">🎬 Try demo mode</button>
         <a class="btn ghost" href="https://api.pr.social/docs/worker" target="_blank" rel="noopener">API docs ↗</a>
       </div>
     </section>`;
@@ -544,6 +531,11 @@ async function completeSingleTask() {
     const reward = (d && d.reward !== undefined) ? d.reward : t.reward;
     const onCheck = d && d.status === 'on_check';
     addEarning('task', reward, { order_id: t.order_id, account: t.account, service_id: t.service_id, platform: t.platform, action: t.action, onCheck });
+    if (t.auto && AppState.auto.running) {
+      AppState.auto.stats.done++;
+      AppState.auto.stats.earned += Number(reward) || 0;
+      autoLog((onCheck ? '⏳ on check · ' : '✓ paid ') + fmtUSD(reward) + ' · @' + t.account, onCheck ? 'warn' : 'ok');
+    }
     if (onCheck) {
       celebrate('⏳ on check');
       toast('Instagram action reported — paid once our check sees it (likes: minutes, follows: hours).', 'info');
@@ -651,7 +643,7 @@ function autoCardHtml() {
       <div class="card-head"><h3>🤖 Auto console</h3><span class="auto-stats" id="auto-stats">${stats}</span></div>
       <button class="btn ${A.running ? 'danger' : 'primary'} block" data-act="auto-toggle">${A.running ? '⏹ Stop auto run' : '▶ Start auto run'}</button>
       <div id="auto-log" class="auto-log">${A.log.length ? A.log.map((l) => `<div class="log-line ${l.cls}"><span>${new Date(l.t).toLocaleTimeString('en-GB')}</span>${esc(l.msg)}</div>`).join('') : '<div class="log-line">Ready. Pick a service, then press Start — orders pull automatically, pace limits & cooldowns respected, Instagram confirm flow handled.</div>'}</div>
-      <p class="hint">${AppState.demo ? 'Demo: fully hands-free — the bot “does” each action and reports, income flows in. ' : 'Live: orders pull automatically — perform the action on the task card, tap Done, the run continues. '}Stops after 3 empty cooldowns or on error.</p>
+      <p class="hint">Orders pull automatically — perform the action on the task card, tap ✓ Done, and the run continues. Stops after 3 empty cooldowns or on error.</p>
     </section>`;
 }
 function autoLog(msg, cls) {
@@ -742,7 +734,7 @@ async function autoToggle() {
   A.startedAt = now();
   A.stats = { pulled: 0, done: 0, earned: 0 };
   A.rest = {};
-  autoLog('▶ Auto run started · service #' + AppState.activeServiceId + (AppState.demo ? ' · 🎬 demo (hands-free)' : ' · live (you do the actions)'), 'ok');
+  autoLog('▶ Auto run started · service #' + AppState.activeServiceId + ' · live (you do the actions)', 'ok');
   render();
   autoPump();
 }
@@ -762,47 +754,30 @@ async function autoPump() {
         await sleep(15000);
         continue;
       }
-      if (AppState.demo) {
-        /* hands-free: pull → simulate the action → confirm → paid */
-        const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
-        const r = d.response;
-        A.stats.pulled++;
-        autoLog(`#${r.id} ${s.action} @${acc} · ${fmtUSD(r.reward)} — doing it…`, 'ok');
-        await sleep(Math.max(2500, (s.delay || 10) * 500));
-        const c = await api('/check', { params: { order_id: r.id, account_identity: acc } });
-        const onCheck = c.status === 'on_check';
-        addEarning('task', c.reward, { order_id: r.id, account: acc, service_id: s.service_id, platform: s.platform, action: s.action, onCheck });
-        A.stats.done++;
-        A.stats.earned += Number(c.reward) || 0;
-        autoLog((onCheck ? '⏳ on check · ' : '✓ paid ') + fmtUSD(c.reward) + ' · @' + acc, onCheck ? 'warn' : 'ok');
-        emptyStreak = 0;
-        await sleep(1200);
-      } else {
-        /* live: pull and hand to the user; wait until the task is resolved */
-        const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
-        const r = d.response;
-        AppState.task = {
-          order_id: r.id, url: r.url, account: acc, reward: r.reward || s.reward,
-          service_id: s.service_id, platform: r.platform || s.platform, action: r.action || s.action,
-          issuedAt: now(), auto: true,
-        };
-        A.stats.pulled++;
-        autoLog(`#${r.id} assigned to @${acc} — do the action, then tap ✓ Done`, 'ok');
-        render();
-        let waited = 0;
-        while (A.running && AppState.task && AppState.task.order_id === r.id && waited < 590e3) {
-          await sleep(800);
-          waited += 800;
-        }
-        if (AppState.task && AppState.task.order_id === r.id) {
-          autoLog('⌛ TTL expired on #' + r.id + ' — releasing', 'warn');
-          try { await api('/ignore', { params: { order_id: r.id, account_identity: acc } }); } catch (e) {}
-          AppState.task = null;
-        }
-        if (!A.running) break;
-        emptyStreak = 0;
-        await sleep(1500);
+      /* pull and hand to the user; wait until the task is resolved */
+      const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
+      const r = d.response;
+      AppState.task = {
+        order_id: r.id, url: r.url, account: acc, reward: r.reward || s.reward,
+        service_id: s.service_id, platform: r.platform || s.platform, action: r.action || s.action,
+        issuedAt: now(), auto: true,
+      };
+      A.stats.pulled++;
+      autoLog(`#${r.id} assigned to @${acc} — do the action, then tap ✓ Done`, 'ok');
+      render();
+      let waited = 0;
+      while (A.running && AppState.task && AppState.task.order_id === r.id && waited < 590e3) {
+        await sleep(800);
+        waited += 800;
       }
+      if (AppState.task && AppState.task.order_id === r.id) {
+        autoLog('⌛ TTL expired on #' + r.id + ' — releasing', 'warn');
+        try { await api('/ignore', { params: { order_id: r.id, account_identity: acc } }); } catch (e) {}
+        AppState.task = null;
+      }
+      if (!A.running) break;
+      emptyStreak = 0;
+      await sleep(1500);
     } catch (e) {
       const code = e && e.code;
       if (code === 'empty' || code === 'flood') {
@@ -949,7 +924,7 @@ function filterServices() { renderServiceList(); }
 routes.accounts = {
   html() {
     let html = '';
-    if (!AppState.token && !AppState.demo) html += `<div class="banner-note">Add your API token in <a href="#/settings">Settings</a> first — then link your accounts here.</div>`;
+    if (!AppState.token) html += `<div class="banner-note">Add your API token in <a href="#/settings">Settings</a> first — then link your accounts here.</div>`;
     html += `
       <section class="card">
         <div class="card-head"><h3>Link accounts</h3><span class="small muted">${AppState.accountsTotal ? fmtNum(AppState.accountsTotal) + ' active' : ''}</span></div>
@@ -984,13 +959,13 @@ routes.accounts = {
     return html;
   },
   async after() {
-    if (AppState.token || AppState.demo) loadAccountsPage(true).catch(e => handleApiError(e)).then(() => refreshIgConfirm());
+    if (AppState.token) loadAccountsPage(true).catch(e => handleApiError(e)).then(() => refreshIgConfirm());
   },
 };
 
 /* Instagram confirm states (none / waiting / checking / failed / confirmed) */
 async function refreshIgConfirm(force) {
-  if (!AppState.token && !AppState.demo) return;
+  if (!AppState.token) return;
   if (!force && AppState.igConfirm && now() - AppState.igConfirm.at < 45e3) return;
   const hasIg = AppState.accounts.some(a => a.platform === 'instagram');
   if (!hasIg) return;
@@ -1014,7 +989,7 @@ function igConfirmBadge(u) {
 }
 
 async function loadAccountsPage(reset) {
-  if (!AppState.token && !AppState.demo) return;
+  if (!AppState.token) return;
   if (reset) { AppState.accounts = []; AppState.accountsTotal = 0; }
   const data = await api('/accounts', {
     params: {
@@ -1072,7 +1047,7 @@ routes.traffic = {
     return html;
   },
   async after() {
-    if (AppState.token || AppState.demo) {
+    if (AppState.token) {
       try { await loadTrafficData(); } catch (e) { AppState.trafficErr = e; }
       if (AppState.trafficTab === 'taken') { try { await loadTrafficTaken(); } catch (e) { handleApiError(e); } }
       if (AppState.route === 'traffic') { $('#traffic-body').innerHTML = trafficBodyHtml(); tick(); }
@@ -1233,7 +1208,7 @@ routes.settings = {
           <input name="proxy" value="${esc(AppState.proxy)}" placeholder="https://corsproxy.io/?url=" spellcheck="false"/>
           <p class="hint">The token is stored only in this browser and sent only to api.pr.social. Prefer a proxy you trust — it would see your token.</p>
           <div class="checkline"><input type="checkbox" name="autonext" ${AppState.autoNext ? 'checked' : ''}/> <span>Auto-fetch the next order after a completed one</span></div>
-          <div class="checkline"><input type="checkbox" name="demo" ${AppState.demo ? 'checked' : ''}/> <span>Demo Mode — simulated data, no real API (explore before your key arrives)</span></div>
+          <p class="hint">☁️ Hosted on Cloudflare Pages? API calls go through your own /api/v1 proxy automatically — no CORS proxy needed. On other hosts, set a CORS proxy above.</p>
           <label class="f">Theme</label>
           <select name="theme">
             <option value="dark" ${AppState.theme === 'dark' ? 'selected' : ''}>Dark</option>
@@ -1273,8 +1248,6 @@ const actions = {
   'auto-toggle': () => autoToggle(),
   'confirm-dismiss': () => { AppState.confirmPrompt = null; render(); },
   'limits-refresh': () => { loadLimits().catch(e => handleApiError(e)); },
-  'demo-on': () => { AppState.demo = true; LS.set('demo', true); toast('🎬 Demo Mode on — explore the full flow with simulated data', 'success'); go('dashboard'); render(); },
-  'demo-exit': () => { AppState.demo = false; LS.set('demo', false); toast('Demo Mode off — add your API token in Settings to go live.', 'info'); render(); },
   'open-sheet': () => { $('#sheet').hidden = false; },
   'close-sheet': () => { $('#sheet').hidden = true; },
   'sheet-go': (el) => { $('#sheet').hidden = true; go(el.dataset.route); },
@@ -1332,7 +1305,9 @@ const actions = {
     box.innerHTML = '<div class="empty">Testing…</div>';
     try {
       const h = await api('/health');
-      let out = `✓ API up · v${esc(h.version || '?')} · redis ${h.redis === false ? 'down ⚠' : 'ok'}`;
+      const mode = window.PR.Api.mode();
+      let out = `✓ API up · v${esc(h.version || '?')} · redis ${h.redis === false ? 'down ⚠' : 'ok'}<br>
+        connection: ${mode === 'local' ? '☁️ same-origin proxy (Cloudflare — no CORS issues)' : '🌐 direct to api.pr.social'}`;
       if (AppState.token) {
         try {
           const s = await ensureServices(true);
@@ -1371,12 +1346,9 @@ const forms = {
     AppState.proxy = g('proxy').trim();
     AppState.theme = g('theme') || 'dark';
     AppState.autoNext = gc('autonext');
-    const wantDemo = gc('demo');
-    AppState.demo = AppState.token ? false : wantDemo;
-    LS.set('demo', AppState.demo);
     saveToken(); saveSettings();
     document.documentElement.dataset.theme = AppState.theme;
-    toast('Saved ✓' + (AppState.demo ? ' · 🎬 Demo Mode ON' : AppState.token ? ' · live API' : ''), 'success');
+    toast('Saved ✓' + (AppState.token ? ' · live API' : ''), 'success');
     pingHealth();
     render();
   },
