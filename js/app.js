@@ -50,6 +50,7 @@ function host(url) { try { return new URL(url).hostname.replace(/^www\./, ''); }
 const AppState = window.AppState = {
   token: LS.get('token', ''),
   proxy: LS.get('proxy', ''),
+  autoOpen: LS.get('autoOpen', true),
   theme: LS.get('theme', 'dark'),
   autoNext: LS.get('autoNext', false),
   earnMode: LS.get('earnMode', 'single'),
@@ -80,7 +81,7 @@ function saveToken() { LS.set('token', AppState.token); }
 LS.del('demo'); /* stale flag from older versions — demo mode removed */
 function saveSettings() {
   LS.set('proxy', AppState.proxy); LS.set('theme', AppState.theme);
-  LS.set('autoNext', AppState.autoNext); LS.set('earnMode', AppState.earnMode);
+  LS.set('autoNext', AppState.autoNext); LS.set('autoOpen', AppState.autoOpen); LS.set('earnMode', AppState.earnMode);
   LS.set('activeServiceId', AppState.activeServiceId); LS.set('earnAccount', AppState.earnAccount);
   LS.set('trafficTab', AppState.trafficTab); LS.set('trafficServiceFilter', AppState.trafficServiceFilter);
 }
@@ -397,14 +398,16 @@ routes.earn = {
             <span class="ttl" data-cdto="${until}" data-kind="ttl">${fmtDur((until - now()) / 1000)}</span>
           </div>
           <div class="task-reward">${fmtUSD(t.reward)}</div>
-          <div class="task-url"><span class="u">${esc(host(t.url))}</span><a class="btn sm primary" href="${esc(t.url)}" target="_blank" rel="noopener">Open ↗</a></div>
-          <div class="task-acc">with account <code>@${esc(t.account)}</code></div>
+          <div class="task-acc">@${esc(t.account)} · ${esc(host(t.url))}</div>
           <div class="task-actions">
+            <a class="btn primary" href="${esc(t.url)}" target="_blank" rel="noopener">🔗 Open</a>
             <button class="btn success" data-act="task-done">✓ Done</button>
-            <button class="btn ghost" data-act="task-skip">Skip</button>
-            <button class="btn danger" data-act="task-broken">Broken</button>
           </div>
-          <p class="hint">Open the link, do the <b>${esc(t.action || 'action')}</b> with this account, then tap ✓ Done (paid instantly). Skip = you can't do it · Broken = dead link.</p>
+          <div class="task-secondary">
+            <button class="linkish" data-act="task-skip">Skip (can't do it)</button>
+            <button class="linkish" data-act="task-broken">Report broken link</button>
+          </div>
+          <p class="hint">Open → do the <b>${esc(t.action || 'action')}</b> with this account → tap ✓ Done. Next order pulls instantly with the next free account.</p>
         </section>`;
     } else if (AppState.earnMode === 'single' && AppState.activeServiceId) {
       html += `<div class="empty card">No active order — tap <b>Get order</b> above to pull work 🎯</div>`;
@@ -672,27 +675,40 @@ async function ensureLimits(force) {
 }
 async function pickAutoAccount(s) {
   const list = eligibleAccounts(await ensureAccountsFor(s.platform));
-  if (!list.length) return null;
+  if (!list.length) return { error: 'no_accounts' };
   const A = AppState.auto;
-  const usable = list.filter((a) => !((A.rest || {})[a.username] > now()));
-  if (!usable.length) return null;
-  if (s.platform === 'instagram' && (s.action === 'like' || s.action === 'follow')) {
+  A.rest = A.rest || {};
+  const rest = A.rest;
+  const usable = list.filter((a) => !((rest[a.username] || 0) > now()));
+  if (!usable.length) {
+    const soon = Math.min.apply(null, list.map((a) => rest[a.username] || (now() + 60e3)));
+    return { error: 'all_resting', waitMs: Math.max(1000, Math.min(soon - now(), 60e3)) };
+  }
+  /* round-robin: never hammer the same account twice in a row */
+  A.rot = A.rot || 0;
+  const order = usable.map((_, i) => usable[(A.rot + i) % usable.length]);
+  const igPace = s.platform === 'instagram' && (s.action === 'like' || s.action === 'follow');
+  if (igPace) {
     try {
       const lim = await ensureLimits();
       const byName = {};
       (lim.accounts || []).forEach((a) => { byName[a.username] = a; });
-      const act = s.action;
-      const cand = usable.filter((a) => {
-        const L = byName[a.username];
-        if (!L) return true;
-        const x = L[act];
-        return x && x.wait === 0 && !x.limit && !L.rest_until;
-      });
-      if (cand.length) return cand[0].username;
-      return null;
-    } catch (e) { /* limits endpoint unavailable — fall through */ }
+      for (const cand of order) {
+        const L = byName[cand.username];
+        if (!L) break; /* limits missing for it — treat as free */
+        if (L.rest_until) { restAccount(cand.username, 1800); continue; }
+        const x = L[s.action];
+        if (x && x.wait > 0) { restAccount(cand.username, Math.min(x.wait, 3600)); continue; }
+        if (x && x.limit) { restAccount(cand.username, 600); continue; }
+        A.rot = (A.rot + 1) % usable.length;
+        return { username: cand.username };
+      }
+      return { error: 'all_resting', waitMs: 30e3 };
+    } catch (e) { /* limits endpoint unavailable — rotate freely below */ }
   }
-  return usable[0].username;
+  const pick = order[0];
+  A.rot = (A.rot + 1) % usable.length;
+  return { username: pick.username };
 }
 async function handleAutoConfirm(s, e) {
   const conf = (e.data && e.data.confirm) || {};
@@ -742,58 +758,79 @@ async function autoPump() {
   const A = AppState.auto;
   if (A.pumping) return;
   A.pumping = true;
-  let emptyStreak = 0;
-  let acc = null;
+  let fullCooldowns = 0;
+  let popWarned = false;
   while (A.running) {
     const s = serviceById(AppState.activeServiceId);
     if (!s) { autoLog('No service selected — stopped', 'bad'); break; }
-    try {
-      acc = await pickAutoAccount(s);
-      if (!acc) {
-        autoLog('All accounts resting / over pace — waiting 15s', 'warn');
-        await sleep(15000);
-        continue;
+    const pick = await pickAutoAccount(s);
+    if (pick.error) {
+      if (pick.error === 'no_accounts') {
+        autoLog('No eligible accounts on ' + s.platform + ' — stopped. Add accounts first.', 'bad');
+        break;
       }
-      /* pull and hand to the user; wait until the task is resolved */
+      autoLog('all accounts resting — next attempt in ' + fmtDur((pick.waitMs || 30000) / 1000), 'warn');
+      await sleep(pick.waitMs || 30000);
+      if (!A.running) break;
+      continue;
+    }
+    const acc = pick.username;
+    try {
       const d = await api('/getOrder', { params: { service_id: s.service_id, account_identity: acc } });
       const r = d.response;
+      fullCooldowns = 0;
       AppState.task = {
         order_id: r.id, url: r.url, account: acc, reward: r.reward || s.reward,
         service_id: s.service_id, platform: r.platform || s.platform, action: r.action || s.action,
         issuedAt: now(), auto: true,
       };
       A.stats.pulled++;
-      autoLog(`#${r.id} assigned to @${acc} — do the action, then tap ✓ Done`, 'ok');
+      autoLog('#' + r.id + ' → @' + acc + ' · ' + fmtUSD(r.reward || s.reward), 'ok');
       render();
+      if (AppState.autoOpen) {
+        const win = window.open(r.url, '_blank');
+        if (!win && !popWarned) { popWarned = true; autoLog('popup blocked — allow popups for auto-open, or tap Open on the card', 'warn'); }
+      }
       let waited = 0;
       while (A.running && AppState.task && AppState.task.order_id === r.id && waited < 590e3) {
-        await sleep(800);
-        waited += 800;
+        await sleep(700);
+        waited += 700;
       }
       if (AppState.task && AppState.task.order_id === r.id) {
-        autoLog('⌛ TTL expired on #' + r.id + ' — releasing', 'warn');
+        autoLog('#' + r.id + ' TTL expired — released', 'warn');
         try { await api('/ignore', { params: { order_id: r.id, account_identity: acc } }); } catch (e) {}
         AppState.task = null;
       }
       if (!A.running) break;
-      emptyStreak = 0;
-      await sleep(1500);
+      await sleep(400); /* tiny breath — next pull uses the NEXT account */
     } catch (e) {
       const code = e && e.code;
       if (code === 'empty' || code === 'flood') {
-        const w = Math.min((e.retryAfter || 60) * 1000, 90e3);
-        autoLog((code === 'empty' ? 'no orders — cooldown ' : 'rate limited — ') + fmtDur(w / 1000), 'warn');
-        emptyStreak++;
-        if (emptyStreak >= 3) { autoLog('3 cooldowns in a row — auto stop', 'bad'); break; }
-        await sleep(w);
+        const raMs = (e.retryAfter || 60) * 1000;
+        /* Account-scoped cooldown: rest this account, rotate to the next one RIGHT
+           AWAY (the docs: keep asking with your other accounts). Only when every
+           account is cooled do we actually wait — that's a real empty pool. */
+        restAccount(acc, Math.min(raMs, 90e3) / 1000);
+        autoLog('@' + acc + (code === 'empty' ? ' cooled' : ' pacing') + ' ' + fmtDur(Math.min(raMs, 90e3) / 1000) + ' — rotating', 'warn');
+        await sleep(300);
+        const list = await ensureAccountsFor(s.platform).catch(() => []);
+        const rest = A.rest || {};
+        const anyFree = eligibleAccounts(list).some((a) => !((rest[a.username] || 0) > now()));
+        if (!anyFree) {
+          fullCooldowns++;
+          const waitMs = Math.min(raMs, 60e3);
+          autoLog('whole pool cooled — waiting ' + fmtDur(waitMs / 1000) + (fullCooldowns >= 2 ? ' · stopping after this' : ''), 'warn');
+          await sleep(waitMs);
+          if (fullCooldowns >= 2) { autoLog('No orders available — auto stop', 'bad'); break; }
+        }
       } else if (code === 'account_not_confirmed') {
         await handleAutoConfirm(s, e);
-        restAccount(acc, 300); /* rotate to the next account; this one confirms meanwhile */
-        await sleep(2000);
+        restAccount(acc, 300); /* rotate; this account confirms meanwhile */
+        await sleep(300);
       } else if (code === 'account_limit' || code === 'account_paused') {
-        autoLog('@' + (acc || '?') + ' over pace / resting ' + ((e.retryAfter || 600) / 60 | 0) + 'min', 'warn');
+        autoLog('@' + (acc || '?') + ' over pace — resting ' + ((e.retryAfter || 600) / 60 | 0) + 'min, rotating', 'warn');
         restAccount(acc, e.retryAfter || 600);
-        await sleep(1500);
+        await sleep(300);
       } else if (code === 'account_check_pending' || code === 'account_check_failed') {
         autoLog('account check: ' + errText(code) + ' — stopped', 'bad');
         break;
@@ -802,7 +839,7 @@ async function autoPump() {
         break;
       } else {
         autoLog('error: ' + errText(code, e.retryAfter), 'bad');
-        await sleep(4000);
+        await sleep(3000);
       }
     }
   }
@@ -1208,6 +1245,7 @@ routes.settings = {
           <input name="proxy" value="${esc(AppState.proxy)}" placeholder="https://corsproxy.io/?url=" spellcheck="false"/>
           <p class="hint">The token is stored only in this browser and sent only to api.pr.social. Prefer a proxy you trust — it would see your token.</p>
           <div class="checkline"><input type="checkbox" name="autonext" ${AppState.autoNext ? 'checked' : ''}/> <span>Auto-fetch the next order after a completed one</span></div>
+          <div class="checkline"><input type="checkbox" name="autoopen" ${AppState.autoOpen ? 'checked' : ''}/> <span>Auto-open the target link when an order arrives (allow popups for this site)</span></div>
           <p class="hint">☁️ Hosted on Cloudflare Pages? API calls go through your own /api/v1 proxy automatically — no CORS proxy needed. On other hosts, set a CORS proxy above.</p>
           <label class="f">Theme</label>
           <select name="theme">
@@ -1346,6 +1384,7 @@ const forms = {
     AppState.proxy = g('proxy').trim();
     AppState.theme = g('theme') || 'dark';
     AppState.autoNext = gc('autonext');
+    AppState.autoOpen = gc('autoopen');
     saveToken(); saveSettings();
     document.documentElement.dataset.theme = AppState.theme;
     toast('Saved ✓' + (AppState.token ? ' · live API' : ''), 'success');
