@@ -211,7 +211,10 @@ textarea { min-height: 110px; resize: vertical; font-family: var(--mono); font-s
 .task-url { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
 .task-url .u { font-size: 13.5px; color: var(--muted); word-break: break-all; flex: 1; min-width: 150px; }
 .task-acc { font-size: 13px; color: var(--muted); }
-.task-actions { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 8px; margin-top: 14px; }
+.task-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.task-actions .btn { min-height: 50px; font-size: 16px; }
+.task-secondary { display: flex; gap: 16px; justify-content: center; margin-top: 10px; }
+.task-secondary .linkish { font-size: 12.5px; color: var(--muted); background: none; border: none; cursor: pointer; text-decoration: underline; }
 
 /* ---------- queue ---------- */
 .q-item { border: 1px solid var(--border-soft); border-radius: 14px; padding: 12px; margin-top: 10px; background: var(--card-2); }
