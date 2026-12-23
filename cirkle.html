@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="bn">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+  <title>Cirkle — SIM মালিকানা পরিবর্তন স্ট্যাটাস</title>
+  <meta name="description" content="Cirkle SIM ownership transfer application status & invoice — search by mobile number."/>
+  <meta name="theme-color" content="#ffffff"/>
+  <link rel="icon" type="image/png" href="cirkle-logo.png"/>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Inter:wght@600;700;800&display=swap" rel="stylesheet"/>
+  <style>
+    :root {
+      --red: #e5232b;
+      --red-dark: #c41a21;
+      --ink: #1a1a1a;
+      --muted: #6b7280;
+      --line: #e5e7eb;
+      --soft: #f7f7f8;
+      --green: #16a34a;
+      --green-soft: #ecfdf3;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0; background: #fff; color: var(--ink);
+      font-family: 'Hind Siliguri', 'Noto Sans Bengali', -apple-system, 'Segoe UI', Roboto, sans-serif;
+      font-size: 16px; line-height: 1.55; min-height: 100dvh;
+    }
+    .wrap { max-width: 430px; margin: 0 auto; padding: 22px 18px calc(34px + env(safe-area-inset-bottom)); }
+
+    /* header */
+    .brand { text-align: center; padding: 10px 0 4px; }
+    .brand img { width: 148px; display: block; margin: 0 auto; }
+    .brand .sub { margin-top: 6px; color: var(--muted); font-size: 13.5px; font-weight: 500; letter-spacing: .01em; }
+    .divider { height: 1px; background: var(--line); margin: 18px 0; }
+
+    /* search card */
+    .search-card { background: var(--soft); border: 1px solid var(--line); border-radius: 16px; padding: 16px; }
+    .search-card label { display: block; font-weight: 600; font-size: 14.5px; margin-bottom: 8px; }
+    .search-row { display: flex; gap: 8px; }
+    .search-row input {
+      flex: 1; min-width: 0; font: inherit; font-size: 16px; letter-spacing: .03em;
+      padding: 13px 14px; border: 1.5px solid var(--line); border-radius: 12px; outline: none; background: #fff;
+    }
+    .search-row input:focus { border-color: var(--red); box-shadow: 0 0 0 3px rgba(229, 35, 43, .12); }
+    .search-row button {
+      font: inherit; font-weight: 700; color: #fff; background: var(--red); border: none;
+      border-radius: 12px; padding: 0 20px; cursor: pointer; font-size: 15.5px;
+    }
+    .search-row button:active { background: var(--red-dark); }
+    .err { color: var(--red); font-size: 13.5px; margin-top: 8px; display: none; }
+    .recent { margin-top: 10px; display: none; flex-wrap: wrap; gap: 6px; }
+    .recent.show { display: flex; }
+    .recent .chip {
+      font-size: 12.5px; font-weight: 600; color: var(--muted); background: #fff;
+      border: 1px solid var(--line); border-radius: 999px; padding: 5px 11px; cursor: pointer;
+    }
+    .hintline { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+
+    /* result */
+    #result { display: none; margin-top: 16px; }
+    .ok-banner {
+      display: flex; align-items: flex-start; gap: 10px;
+      background: var(--green-soft); border: 1px solid #bfe9cf; border-radius: 14px;
+      padding: 13px 14px; margin-bottom: 14px;
+    }
+    .ok-banner .tick {
+      width: 26px; height: 26px; border-radius: 50%; background: var(--green); color: #fff;
+      display: grid; place-items: center; font-size: 15px; font-weight: 800; flex: none; margin-top: 2px;
+    }
+    .ok-banner b { display: block; font-size: 15.5px; color: #14532d; }
+    .ok-banner span { font-size: 13.5px; color: #166534; }
+
+    .card { border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 14px; background: #fff; }
+    .card h3 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }
+    .kv { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 15px; border-top: 1px dashed var(--line); }
+    .kv:first-of-type { border-top: none; }
+    .kv .k { color: var(--muted); }
+    .kv .v { font-weight: 600; text-align: right; word-break: break-all; }
+    .badge {
+      display: inline-block; font-size: 12.5px; font-weight: 700; padding: 4px 12px;
+      border-radius: 999px; background: var(--green-soft); color: #166534; border: 1px solid #bfe9cf;
+    }
+    .badge.due { background: #fff7ed; color: #9a3412; border-color: #fed7aa; }
+
+    /* invoice */
+    .inv-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px; }
+    .inv-head .t { font-weight: 800; font-size: 17px; font-family: Inter, 'Hind Siliguri', sans-serif; }
+    .inv-head .no { color: var(--muted); font-size: 13px; }
+    table.inv { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    table.inv td { padding: 11px 0; border-top: 1px dashed var(--line); font-size: 15px; }
+    table.inv td:last-child { text-align: right; font-weight: 600; white-space: nowrap; }
+    table.inv tr.total td { border-top: 2px solid var(--ink); font-weight: 800; font-size: 16.5px; }
+    table.inv tr.total td:last-child { color: var(--red); font-size: 19px; }
+    .payline { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
+    .foot { text-align: center; color: var(--muted); font-size: 12px; margin-top: 18px; line-height: 1.7; }
+    .btn-print {
+      width: 100%; font: inherit; font-weight: 700; font-size: 15.5px; cursor: pointer;
+      background: #fff; color: var(--red); border: 1.5px solid var(--red); border-radius: 12px; padding: 12px;
+    }
+    .btn-print:active { background: #fef2f2; }
+
+    @media print {
+      body { background: #fff; }
+      .no-print { display: none !important; }
+      .wrap { max-width: 100%; padding: 0; }
+      .card, .ok-banner { border-color: #ddd; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="brand no-print">
+      <img src="cirkle-logo.png" alt="Cirkle"/>
+      <div class="sub">SIM মালিকানা পরিবর্তন — আবেদন স্ট্যাটাস ও ইনভয়েস</div>
+    </header>
+
+    <section class="search-card no-print">
+      <label for="msisdn">মোবাইল নাম্বার দিয়ে খুঁজুন</label>
+      <div class="search-row">
+        <input id="msisdn" type="tel" inputmode="numeric" maxlength="11" placeholder="01XXXXXXXXX" autocomplete="off"/>
+        <button id="go" type="button">খুঁজুন</button>
+      </div>
+      <div class="err" id="err">সঠিক ১১ ডিজিটের মোবাইল নাম্বার লিখুন (যেমন: 01712345678)</div>
+      <div class="recent" id="recent"></div>
+      <div class="hintline">নাম্বার দিলে মালিকানা পরিবর্তনের আবেদনের বর্তমান অবস্থা ও ইনভয়েস দেখা যাবে।</div>
+    </section>
+
+    <section id="result" aria-live="polite">
+      <div class="ok-banner">
+        <div class="tick">✓</div>
+        <div>
+          <b>আবেদন সফলভাবে জমা হয়েছে</b>
+          <span>আপনার সিমের মালিকানা পরিবর্তনের (Ownership Transfer) আবেদন গ্রহণ করা হয়েছে।</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>আবেদনের তথ্য</h3>
+        <div class="kv"><span class="k">আবেদন নম্বর</span><span class="v" id="r-appid">—</span></div>
+        <div class="kv"><span class="k">আবেদনকারীর নাম</span><span class="v" id="r-name">—</span></div>
+        <div class="kv"><span class="k">মোবাইল নাম্বার</span><span class="v" id="r-num">—</span></div>
+        <div class="kv"><span class="k">জমার তারিখ</span><span class="v" id="r-date">—</span></div>
+        <div class="kv"><span class="k">বর্তমান অবস্থা</span><span class="v"><span class="badge">জমা হয়েছে ✓</span></span></div>
+      </div>
+
+      <div class="card" id="inv-card">
+        <div class="inv-head">
+          <div>
+            <div class="t">Invoice</div>
+            <div class="no" id="r-invno">—</div>
+          </div>
+          <span class="badge due" id="r-pay">পরিশোধ বাকি</span>
+        </div>
+        <table class="inv">
+          <tr><td>সিমের মূল্য (SIM price)</td><td>৳ 230</td></tr>
+          <tr><td>মালিকানা পরিবর্তন ফী (Malikana)</td><td>৳ 250</td></tr>
+          <tr class="total"><td>সর্বমোট (Total)</td><td>৳ 480</td></tr>
+        </table>
+        <div class="payline no-print">
+          <span style="color:var(--muted);font-size:13px">সিম হাতে পেয়ে মোট ৳ 480 পরিশোধ করবেন।</span>
+        </div>
+      </div>
+
+      <button class="btn-print no-print" id="print" type="button">🖨️ প্রিন্ট / PDF সেভ করুন</button>
+    </section>
+
+    <footer class="foot no-print">
+      Cirkle SIM Services · এটি একটি ডেমো স্ট্যাটাস পেজ<br/>
+      সহায়তায়: হটলাইন ১৯৮
+    </footer>
+  </div>
+
+  <script>
+    'use strict';
+    const $ = (s) => document.querySelector(s);
+    const numInput = $('#msisdn');
+
+    /* recent searches (this browser only) */
+    function recentGet() { try { return JSON.parse(localStorage.getItem('cirkle_recent') || '[]'); } catch (e) { return []; } }
+    function recentAdd(n) {
+      let r = recentGet().filter((x) => x !== n);
+      r.unshift(n); if (r.length > 3) r.length = 3;
+      try { localStorage.setItem('cirkle_recent', JSON.stringify(r)); } catch (e) {}
+      renderRecent();
+    }
+    function renderRecent() {
+      const r = recentGet(), box = $('#recent');
+      if (!r.length) { box.classList.remove('show'); return; }
+      box.classList.add('show');
+      box.innerHTML = '<span style="font-size:12px;color:var(--muted);align-self:center">সাম্প্রতিক:</span>' +
+        r.map((n) => '<button class="chip" type="button" data-n="' + n + '">' + n + '</button>').join('');
+      box.querySelectorAll('.chip').forEach((c) => c.addEventListener('click', () => { numInput.value = c.dataset.n; search(); }));
+    }
+
+    /* deterministic demo data — same number always shows the same application */
+    function seedOf(n) { let s = 0; for (const ch of n) s = (s * 31 + ch.charCodeAt(0)) % 999983; return s; }
+    const NAMES = ['রহিম উদ্দিন', 'নুসরাত জাহান', 'তানভীর হাসান', 'সুমাইয়া আক্তার', 'জাহিদ হাসান', 'মিম আক্তার', 'আরফান চৌধুরী', 'শিরিন সুলতানা', 'কামরুল ইসলাম', 'ফারিয়া রহমান'];
+    const MONTHS = ['জানুয়ারি', 'ফেব্রুয়ারি', 'মার্চ', 'এপ্রিল', 'মে', 'জুন', 'জুলাই', 'আগস্ট', 'সেপ্টেম্বর', 'অক্টোবর', 'নভেম্বর', 'ডিসেম্বর'];
+
+    function search() {
+      const n = numInput.value.replace(/\D/g, '');
+      if (!/^01[3-9]\d{8}$/.test(n)) { $('#err').style.display = 'block'; return; }
+      $('#err').style.display = 'none';
+      recentAdd(n);
+
+      const seed = seedOf(n);
+      const name = NAMES[seed % NAMES.length];
+      const appId = 'CK-' + String(100000 + (seed % 900000));
+      const d = new Date(Date.now() - (seed % 5) * 86400e3 - ((seed >> 3) % 20) * 3600e3);
+      const dateStr = d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear() + ' — ' +
+        String(d.getHours() % 12 || 12).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + (d.getHours() >= 12 ? ' PM' : ' AM');
+      const invNo = 'INV-' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(1000 + (seed % 9000));
+
+      $('#r-appid').textContent = appId;
+      $('#r-name').textContent = name;
+      $('#r-num').textContent = n;
+      $('#r-date').textContent = dateStr;
+      $('#r-invno').textContent = invNo;
+
+      $('#result').style.display = 'block';
+      try { $('#result').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* older engines */ }
+    }
+
+    $('#go').addEventListener('click', search);
+    numInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
+    numInput.addEventListener('input', () => { $('#err').style.display = 'none'; });
+    $('#print').addEventListener('click', () => window.print());
+    renderRecent();
+  </script>
+</body>
+</html>
